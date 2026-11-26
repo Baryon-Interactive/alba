@@ -52,7 +52,7 @@ Opening a branch or writing a report is not the same as being done. End the fina
 
 ## 5. Handing a long job to the monitor
 
-A build, a package step or a batch on another machine can take an hour or more. Do not sit and wait for it with your session open: it holds one of the tool's worker slots and a window of your subscription for nothing. When the job is **already running on its own** (started with `Start-Process`, `nohup`, a scheduled or detached remote script: it must go on if you stop), and the next step really depends on its result, end this round with status `monitoring` and a `monitor`:
+A build, a package step or a batch on another machine can take an hour or more. Do not sit and wait for it with your session open: it holds one of the tool's worker slots and a window of your subscription for nothing. When the job is **already running on its own** (it must go on if you stop: `nohup` or `setsid` on Linux and macOS, a scheduled or detached remote script, or on Windows a process with a hidden console of its own, see below), and the next step really depends on its result, end this round with status `monitoring` and a `monitor` (add its `"pid"` when you know it):
 
 ```
 --- alba-report ---
@@ -67,6 +67,11 @@ A build, a package step or a batch on another machine can take an hour or more. 
 - `deadline_minutes` is when you want to be called back whatever happens: about one and a half times what the job should take.
 - Commit and leave the tree clean first. Then do nothing else: do not keep working on the job's inputs.
 - When the job is over, failed, or the deadline passes, you are continued in the **same session**, first, ahead of new work. The first thing you read is the result and the end of the check's output, with your own `note`. Use the note to leave yourself the next step.
+- **On Windows, start a background job hidden, never without a console.** A job started with `DETACHED_PROCESS` (or Node's `detached: true`, `start`, or `Start-Process` without `-WindowStyle Hidden`) has no console, so every console program it runs (ssh, git, cmd, python) opens a new window on the person's desktop, every few seconds for a job that polls. Give it a hidden console of its own instead, which its children share and which outlives your session:
+  - Python: `subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)`.
+  - PowerShell: `Start-Process -FilePath python -ArgumentList 'job.py' -WindowStyle Hidden -PassThru` (its `.Id` is the pid), with the output written to a log by the job itself.
+  - From Node, start one of those; `detached: true` is `DETACHED_PROCESS`.
+  The monitor refuses a job that is a console program without a console: it stops the job and hands the order back to you with this recipe.
 - Do not use `monitoring` for something a person must decide (that is `waiting`), or for a command that is quick (just wait for it), or for a job that dies when you stop.
 
 ## 6. A start receipt and a step list

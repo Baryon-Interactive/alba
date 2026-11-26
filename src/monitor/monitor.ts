@@ -100,11 +100,26 @@ export function monitorNote(spec: MonitorSpec, result: Exclude<MonitorResult, 'w
   ].join('\n');
 }
 
+/** How to start a background job on Windows without windows; the worker rules (templates/skills/alba-worker-rules) say the same. */
+export const HIDDEN_JOB_RECIPE = 'Start it again with a hidden console of its own: in Python `subprocess.Popen(..., stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)`, in PowerShell `Start-Process -WindowStyle Hidden ...`. Never `DETACHED_PROCESS`, and never Node\'s `detached: true` on Windows.';
+
+/** What the worker is told when the job it handed over runs without a console (see src/monitor/console.ts). */
+export function consolelessNote(spec: MonitorSpec, pid: number, program: string, stopped: boolean): string {
+  return [
+    `The monitor refused the job you handed over (pid ${pid}, ${program}): it was started without a console (DETACHED_PROCESS, or Node's \`detached: true\`), so on Windows every console program it runs (ssh, git, cmd, python) opens a new window on the person's desktop.`,
+    stopped ? 'Alba stopped the job and what it had started.' : `Alba could not stop it: stop pid ${pid} and what it started yourself first.`,
+    '', HIDDEN_JOB_RECIPE, 'Then hand it to the monitor again with its new pid.',
+    ...(spec.note ? ['', `Your own note when you handed it over: ${spec.note}`] : []),
+  ].join('\n');
+}
+
 /**
  * One pass over the orders in stage `monitoring`: the check command is run once for each (with a timeout, in a folder that is allowed);
  * when the success or failure condition holds, or the deadline has passed, the order is queued again for the same worker to continue.
  * A job whose process (`monitor.pid`) has ended, or whose pid now belongs to another process, is checked once more: its conditions
- * decide, and when neither holds it ended without success (`failed`). It does not touch workers, quota or the day's run count.
+ * decide, and when neither holds it ended without success (`failed`). On Windows a job that is a console program without a console
+ * is refused on the first pass (stopped, and the order handed back with how to start it hidden): its console children open windows.
+ * It does not touch workers, quota or the day's run count.
  */
 export function runMonitors(project: ProjectConfig, orders: Orders, probes: Probes, skip: ReadonlySet<string> = new Set()): MonitorPass {
   const pass: MonitorPass = { done: [], problems: [], resolved: [] };
@@ -118,6 +133,19 @@ export function runMonitors(project: ProjectConfig, orders: Orders, probes: Prob
     if (!state || !spec) { pass.problems.push({ tag, text: t('{tag}: the report that handed over the monitor has no monitor to run.', { tag }) }); continue; }
     const stale = staleMonitor(project, doc, probes);
     const exitedPid = stale && 'pid' in stale.evidence ? Number(stale.evidence.pid) : undefined;
+    const jobPid = state.pid ?? spec.pid;
+    const consoleless = jobPid && !stale && state.checks === 0 ? probes.consolelessProgram?.(jobPid) : undefined;
+    if (jobPid && consoleless) {
+      const stop = probes.stopTree?.(jobPid, state.process_started_at);
+      const stopped = !!stop && !stop.problem && stop.stopped.includes(jobPid);
+      const why = t('the job (pid {pid}, {program}) runs without a console, so every console program it starts opens a window on the desktop', { pid: jobPid, program: consoleless });
+      orders.monitorResolved(tag, 'refused', why, consolelessNote(spec, jobPid, consoleless, stopped));
+      pass.resolved.push(tag);
+      pass.done.push(stopped
+        ? t('{tag}: {why}; the job was stopped and the order goes back to its worker to start it hidden', { tag, why })
+        : t('{tag}: {why}; the job could not be stopped and the order goes back to its worker to stop it and start it hidden', { tag, why }));
+      continue;
+    }
     const hasCheck = Array.isArray(spec.check) && spec.check.length > 0;
     let cwd = doc.order.worktree ?? project.root;
     let ran: { code: number | null; output: string; timedOut: boolean; error?: string } = { code: null, output: '', timedOut: false };

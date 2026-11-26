@@ -7,6 +7,8 @@ import { closeStateStores, stateStore } from '../src/orders/backend.ts';
 import { Orders } from '../src/orders/service.ts';
 import { validateMonitor, validateReport } from '../src/orders/report.ts';
 import { runMonitors } from '../src/monitor/monitor.ts';
+import { consolelessProgram, parseConsoleProbe } from '../src/monitor/console.ts';
+import { spawn } from 'node:child_process';
 import type { Probes } from '../src/tick/gather.ts';
 import { tmpDir } from './tmp.ts';
 
@@ -236,5 +238,73 @@ test('after monitor: waiting before timestamp, resolves once clock passes it (bo
     assert.equal(orders.stage(orders.get('A1')).stage, 'queued');
   } finally {
     env.cleanup();
+  }
+});
+
+test('a job handed to the monitor without a console is stopped and handed back with how to start it hidden', () => {
+  const env = makeProject();
+  try {
+    const clock = new Date('2026-06-01T10:00:00Z');
+    const started = '2026-06-01T09:59:00.000Z';
+    const orders = new Orders(stateStore(env.project), () => clock.toISOString(), 'tick', () => started);
+    for (const [tag, pid] of [['D1', 4242], ['H1', 4343]] as const) {
+      orders.add({ tag, title: tag, kind: 'code' });
+      orders.report(tag, { status: 'monitoring', summary: 'acceptance job started', evidence: [], commits: [], monitor: { done_when: { after: '2026-06-02T00:00:00Z' }, deadline_minutes: 120, pid, note: 'read the acceptance log' } });
+    }
+    const stops: [number, string | undefined][] = [];
+    const probes: Probes = {
+      ...fakeProbes(() => clock), isAlive: () => true, processStartedAt: () => started,
+      consolelessProgram: pid => (pid === 4242 ? 'python.exe' : undefined),
+      stopTree: (pid, expected) => { stops.push([pid, expected]); return { stopped: [4244, pid], leftRunning: [] }; },
+    };
+    const pass = runMonitors(env.project, orders, probes);
+    assert.deepEqual(pass.resolved, ['D1']);
+    assert.deepEqual(stops, [[4242, started]]);
+    assert.match(pass.done.join(' '), /D1: the job \(pid 4242, python\.exe\) runs without a console.*was stopped/);
+    const d1 = orders.get('D1');
+    assert.equal(d1.monitor?.resolved?.result, 'refused');
+    assert.equal(orders.stage(d1).stage, 'queued');
+    const note = d1.actions.at(-1)?.note ?? '';
+    assert.match(note, /pid 4242, python\.exe/);
+    assert.match(note, /Alba stopped the job/);
+    assert.match(note, /CREATE_NO_WINDOW \| subprocess\.CREATE_NEW_PROCESS_GROUP/);
+    assert.match(note, /Start-Process -WindowStyle Hidden/);
+    assert.match(note, /read the acceptance log/);
+    // A job with a console is monitored as usual, and the console is only asked about on the first pass.
+    assert.equal(orders.stage(orders.get('H1')).stage, 'monitoring');
+    let asked = 0;
+    runMonitors(env.project, orders, { ...probes, consolelessProgram: () => { asked += 1; return 'python.exe'; } });
+    assert.equal(asked, 0);
+    assert.equal(orders.stage(orders.get('H1')).stage, 'monitoring');
+
+    // When the job cannot be stopped, the worker is told to stop it first.
+    orders.add({ tag: 'D2', title: 'D2', kind: 'code' });
+    orders.report('D2', { status: 'monitoring', summary: 'job started', evidence: [], commits: [], monitor: { done_when: { after: '2026-06-02T00:00:00Z' }, deadline_minutes: 120, pid: 5151 } });
+    const failed = runMonitors(env.project, orders, { ...probes, consolelessProgram: () => 'node.exe', stopTree: () => ({ stopped: [], leftRunning: [], problem: 'stop' }) });
+    assert.deepEqual(failed.resolved, ['D2']);
+    assert.match(failed.done.join(' '), /could not be stopped/);
+    assert.match(orders.get('D2').actions.at(-1)?.note ?? '', /could not stop it: stop pid 5151/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('the console probe reports a console program without a console and nothing else', async () => {
+  assert.equal(parseConsoleProbe('3 False 6 python\r\n'), 'python.exe');
+  assert.equal(parseConsoleProbe('2 False 6 pythonw'), 'pythonw.exe');
+  assert.equal(parseConsoleProbe('2 False 6 Game'), undefined, 'a GUI program never has a console');
+  assert.equal(parseConsoleProbe('3 True 6 python'), undefined, 'it has a console');
+  assert.equal(parseConsoleProbe('3 False 87 python'), undefined, 'the process is gone');
+  assert.equal(parseConsoleProbe(''), undefined);
+  if (process.platform !== 'win32') { assert.equal(consolelessProgram(process.pid), undefined); return; }
+  const wait = ['-e', 'setTimeout(() => {}, 60000)'];
+  const detached = spawn(process.execPath, wait, { detached: true, windowsHide: true, stdio: 'ignore' });
+  const hidden = spawn(process.execPath, wait, { windowsHide: true, stdio: 'ignore' });
+  try {
+    await Promise.all([detached, hidden].map(c => new Promise(resolve => c.once('spawn', resolve))));
+    assert.equal(consolelessProgram(detached.pid!), 'node.exe');
+    assert.equal(consolelessProgram(hidden.pid!), undefined);
+  } finally {
+    detached.kill(); hidden.kill();
   }
 });
