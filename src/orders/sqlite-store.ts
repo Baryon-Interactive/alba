@@ -389,6 +389,12 @@ export class SqliteStore implements OrderStore {
   }
   eventsAfter(id: number): (OrderEvent & { id: number })[] { return this.eventRows({ after: id }); }
   lastEventId(): number { return Number(this.db.prepare('SELECT COALESCE(MAX(id), 0) AS id FROM events').get()!.id); }
+  /** Changes whenever anything was written to this database: by this connection (total_changes) or by any other connection or
+   * process (data_version). Two tiny reads, cheap enough to check before reusing a computed view. */
+  changeToken(): string {
+    const version = this.db.prepare('PRAGMA data_version').get()!.data_version, changes = this.db.prepare('SELECT total_changes() AS n').get()!.n;
+    return `${version}:${changes}`;
+  }
   close(): void { this.db.close(); }
   tags(): string[] { return this.db.prepare('SELECT tag FROM orders ORDER BY tag').all().map(row => row.tag as string); }
   private document(row: Record<string, unknown>): OrderDoc {

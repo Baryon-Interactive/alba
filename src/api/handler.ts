@@ -32,7 +32,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { runCheck, summary } from '../check/check.ts';
 import { loadProject, type ProjectConfig } from '../config.ts';
-import { UserError, defaultLang, t, withLang, type Lang } from '../i18n.ts';
+import { UserError, currentLang, defaultLang, t, withLang, type Lang } from '../i18n.ts';
 import { answerOrder } from '../run/answer.ts';
 import { readInbox } from '../run/inbox.ts';
 import { liveActivityTimes } from '../run/messages.ts';
@@ -171,6 +171,28 @@ const LOG_READ_BYTES = 1_000_000;
 /** Doctor checks running now, by project and tool ids: the same check asked again joins the running one. */
 const doctorRuns = new Map<string, Promise<DoctorResult[]>>();
 const projectCaches = new WeakMap<ApiContext, { at: number; revision: number; projects: ProjectConfig[]; workers?: WorkersFile; value: A.ProjectInfo[] }>();
+/** Overview answers take up to a second or two to build and every console tab reads them again after each stream message. One
+ * answer is reused while nothing changed: no write to any project's SQLite state (from this process or another), same server
+ * revision, no new stream message that changes lists, same projects, workers and language, and at most OVERVIEW_TTL_MS old
+ * (minute counters in it follow the clock). Writes through the interface drop it. Projects on the files backend are never cached. */
+const OVERVIEW_TTL_MS = 5000;
+const overviewCaches = new WeakMap<ApiContext, Map<string, { at: number; revision: number; sequence?: number; state: string; projects: ProjectConfig[]; workers?: WorkersFile; value: unknown }>>();
+function cachedOverview<T>(ctx: ApiContext, key: string, build: () => T): T {
+  const lang = currentLang(), id = `${lang}:${key}`;
+  let cache = overviewCaches.get(ctx);
+  if (!cache) { cache = new Map(); overviewCaches.set(ctx, cache); }
+  const stores = ctx.projects.map(p => stateStore(p));
+  if (!stores.every(s => s instanceof SqliteStore)) return build();
+  const state = stores.map(s => (s as SqliteStore).changeToken()).join('|');
+  const hit = cache.get(id), now = Date.now();
+  if (hit && hit.state === state && hit.revision === ctx.revision && hit.sequence === ctx.hub?.changes && hit.projects === ctx.projects && hit.workers === ctx.workers && now - hit.at >= 0 && now - hit.at < OVERVIEW_TTL_MS) return hit.value as T;
+  const revision = ctx.revision, sequence = ctx.hub?.changes;
+  const value = build();
+  // Something wrote while it was built (another process): the answer may already be old, so it is not kept.
+  if (stores.map(s => (s as SqliteStore).changeToken()).join('|') === state) cache.set(id, { at: now, revision, sequence, state, projects: ctx.projects, workers: ctx.workers, value });
+  else cache.delete(id);
+  return value;
+}
 
 /** UserError messages are for people; the status comes from what they say. */
 function classify(e: UserError): ApiFailure {
@@ -339,6 +361,7 @@ async function route(ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
     // The server let the request in (auth.ts): the key in x-alba-token, or a browser session from an allowed origin.
     if (!admitted(req)) throw new ApiFailure(401, 'unauthorized', 'A write needs the console key in the header x-alba-token, or a signed-in browser session.');
     projectCaches.delete(ctx);
+    overviewCaches.delete(ctx);
   };
   /** A project's orders without the tick's findings: cheap, and what almost every call needs. */
   const light = (id: string | undefined): View => {
@@ -497,13 +520,13 @@ async function route(ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
       const now = new Date();
       const cached = ctx.readings?.() ?? ctx.peek();
       const snap: Snapshot = { ...(cached ?? { at: now.toISOString() }), projects: ctx.projects.map(config => ({ ...(cached?.projects.find(v => v.config.id === config.id) ?? { rows: [] }), config, orders: new Orders(stateStore(config)) })) };
-      return json(res, 200, overviewProject(snap, project, ctx.workers, ctx.extraProblems, ctx.loop?.()?.lastTickAt, now));
+      return json(res, 200, cachedOverview(ctx, `project:${project}`, () => overviewProject(snap, project, ctx.workers, ctx.extraProblems, ctx.loop?.()?.lastTickAt, now)));
     }
     if (parts[0] === 'overview' && parts[1] === 'all' && parts.length === 2) {
       const now = new Date();
       const cached = ctx.readings?.() ?? ctx.peek();
       const snap: Snapshot = { ...(cached ?? { at: now.toISOString() }), projects: ctx.projects.map(config => ({ ...(cached?.projects.find(v => v.config.id === config.id) ?? { rows: [] }), config, orders: new Orders(stateStore(config)) })) };
-      return json(res, 200, overviewAll(snap, ctx.workers, ctx.extraProblems, ctx.loop?.()?.lastTickAt, now));
+      return json(res, 200, cachedOverview(ctx, 'all', () => overviewAll(snap, ctx.workers, ctx.extraProblems, ctx.loop?.()?.lastTickAt, now)));
     }
     if (parts[0] === 'workers' && parts[2] === 'yaml' && parts.length === 3) {
       const file = workersFile();
