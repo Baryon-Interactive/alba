@@ -50,6 +50,7 @@ import { liveRuns } from '../run/live.ts';
 import { pickupOutbox } from '../run/messages.ts';
 import { lingeringOf } from '../run/lingering.ts';
 import { tableStartedAt } from '../monitor/process.ts';
+import { consolelessProgram } from '../monitor/console.ts';
 import { producerHeartbeatProblem } from '../producer/producer.ts';
 import { producerSessionHeartbeatProblem } from '../producer/session.ts';
 import { budgetProblem } from '../producer/session-usage.ts';
@@ -93,6 +94,8 @@ export interface Probes {
   stopProcessOnly?(pid: number, expectedStartedAt: string | undefined): ProcessStop;
   /** When the process started, as an ISO time, or undefined when it cannot be read. Used to be sure a pid is still the run's own process. Optional. */
   processStartedAt?(pid: number): string | undefined;
+  /** On Windows, the file name of a console program that runs without a console (started with DETACHED_PROCESS): each console program it starts opens a window. Optional. */
+  consolelessProgram?(pid: number): string | undefined;
   /** Starts a program in the background with stdout and stderr appended to a log file; returns its pid. */
   spawnDetached(program: string, args: string[], options: { cwd: string; env: Record<string, string>; envUnset: string[]; logFile: string; eventsFile?: string; stdinFile?: string }): number;
 }
@@ -215,6 +218,7 @@ export const systemProbes: Probes = {
     const timedOut = (r.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT';
     return { code: r.status, output: `${r.stdout ?? ''}${r.stderr ?? ''}`, timedOut, ...(r.error && !timedOut ? { error: r.error.message } : {}) };
   },
+  consolelessProgram,
   spawnDetached: spawnDetachedProgram,
 };
 
