@@ -58,6 +58,9 @@ export interface HubOptions {
 
 const MAX_LOG_CHUNK = 256 * 1024;
 
+/** Messages the console only uses for one run or order page; overview answers do not depend on them. */
+const DETAIL_ONLY: ReadonlySet<string> = new Set(['hello', 'run.log', 'run.transcript', 'run.activity', 'run.updated']);
+
 /**
  * Server-Sent Events for the board. It watches each project's state folder (`events.jsonl`, `quota-history.jsonl`) and the logs that a
  * client subscribed to, and sends what was appended. It keeps the last messages in memory to replay them after a reconnect.
@@ -65,6 +68,7 @@ const MAX_LOG_CHUNK = 256 * 1024;
 export class Hub {
   readonly boot = randomBytes(4).toString('hex');
   private seq = 0;
+  private listChanges = 0;
   private readonly ring: Message[] = [];
   private readonly clients = new Set<Client>();
   private readonly marks = new Map<string, { events: number; eventCount: number; quota: number }>();
@@ -125,10 +129,13 @@ export class Hub {
   }
 
   clientCount(): number { return this.clients.size; }
+  /** Goes up with every message that can change what lists and overviews show (not log lines, transcripts or run activity). */
+  get changes(): number { return this.listChanges; }
 
   /** Sends a message to the clients of the project and keeps it for replay. */
   publish<N extends StreamEventName>(project: string, name: N, data: StreamEvents[N]): number {
     const message: Message = { n: ++this.seq, project, name, data };
+    if (!DETAIL_ONLY.has(name)) this.listChanges++;
     this.ring.push(message);
     if (this.ring.length > this.ringSize) this.ring.shift();
     for (const c of this.clients) if (c.project === project) this.write(c, message);

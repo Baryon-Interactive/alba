@@ -4,6 +4,7 @@ import { overviewAll } from '../src/api/overview-all.ts';
 import { fixture } from './api-fixture.ts';
 import { Orders } from '../src/orders/service.ts';
 import { stateStore } from '../src/orders/backend.ts';
+import { SqliteStore } from '../src/orders/sqlite-store.ts';
 
 test('overview API counts two running and four monitoring jobs against kind and heavy caps', async () => {
   const f = await fixture({ populate: false, second: true, project: () => ({
@@ -95,4 +96,45 @@ test('14 UTC days use approval/rework and run end times; queue latency uses firs
   assert.equal(later.metrics.runSuccessRate, undefined);
   assert.equal(later.metrics.medianLeadHours, undefined);
   assert.equal(later.recentMerges.count, 2);
+});
+
+test('overview answers are reused until state changes: a write on any connection, a list message, or a write through the interface', async () => {
+  const f = await fixture({ populate: false, project: () => ({ state: { backend: 'sqlite' } }) });
+  const project = f.board.ctx.projects[0];
+  const orders = new Orders(stateStore(project));
+  orders.add({ tag: 'A1', title: 'First', kind: 'sim' });
+  const settle = async () => { f.board.hub.scan(); await new Promise(resolve => setTimeout(resolve, 5)); };
+  const read = async (p = '/api/overview/all') => { const r = await f.get(p); assert.equal(r.status, 200); return r.body; };
+  await settle();
+  const first = await read();
+  await settle();
+  assert.equal((await read()).at, first.at, 'nothing changed: the same answer');
+  const slice = await read('/api/p/demo/overview');
+  await settle();
+  assert.equal((await read('/api/p/demo/overview')).at, slice.at);
+
+  orders.add({ tag: 'A2', title: 'Second', kind: 'sim' });                 // the server's own connection
+  const afterOwn = await read();
+  assert.notEqual(afterOwn.at, first.at);
+  assert.equal(afterOwn.projects[0].total, 2);
+
+  const other = new SqliteStore(project.state_dir);                       // another connection, as a worker's CLI would write
+  try { new Orders(other).add({ tag: 'A3', title: 'Third', kind: 'sim' }); } finally { other.close(); }
+  const afterOther = await read();
+  assert.equal(afterOther.projects[0].total, 3);
+  await settle();
+  const settled = await read();
+
+  f.board.hub.publish('demo', 'run.log', { key: 'A1-r1', lines: ['x'], offset: 0 } as never);
+  await settle();
+  assert.equal((await read()).at, settled.at, 'a log line changes no list');
+  f.board.hub.publish('demo', 'order.updated', { project: 'demo', tag: 'A1' } as never);
+  await settle();
+  const afterMessage = await read();
+  assert.notEqual(afterMessage.at, settled.at, 'a list message is answered fresh');
+
+  const queued = await f.write('/api/orders/A1/actions?project=demo', { action: 'queue' });
+  assert.equal(queued.status, 200);
+  const afterWrite = await read();
+  assert.equal(afterWrite.projects[0].stages.queued, 1);
 });

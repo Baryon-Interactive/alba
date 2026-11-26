@@ -12,7 +12,7 @@ import { decisionList } from '../ledger/decisions.ts';
 import { countStages, pendingPicksOf, summaryOf, workerViews, type ViewEnv } from './views.ts';
 import { NEEDS_YOU } from '../web/snapshot.ts';
 import { t } from '../i18n.ts';
-import { producerCases, producerPolicy, producerState, producerWouldDo } from '../producer/producer.ts';
+import { producerPolicy, producerState } from '../producer/producer.ts';
 import { gatesStatus } from '../gates/state.ts';
 import { capacityUsage } from '../tick/capacity.ts';
 import { routingOf } from '../routing/classify.ts';
@@ -99,7 +99,8 @@ export function overviewAll(snap: Snapshot, workersFile?: WorkersFile, extra: (p
       capacity: capacityUsage(capacityOrders, view.config.dispatch.caps),
       needsYou: { count: needs.length, items: needs }, problems: { count: problems.length, items: problems }, running: { count: running.length, items: running }, pendingQuotes: { count: pendingQuotes.count, items: pendingQuotes.items },
       ...(pendingPicks.length ? { pendingPicks: { count: pendingPicks.length, items: pendingPicks } } : {}), stages: countStages(items), next: { moves, heldBack: view.tick?.heldBack ?? [] }, ...(view.error ? { error: view.error } : {}),
-      producer: (() => { const state = producerState(view.config); const policy = producerPolicy(view.config); const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(); return { openCases: policy.enabled ? producerCases(view.config, true).length : 0, wouldDoToday: policy.enabled ? producerWouldDo(view.config).filter(a => Date.parse(a.at) >= today).length : 0, paused: state.paused }; })(),
+      // One read of the producer state: its cases and actions grow to megabytes, and this runs on every overview request.
+      producer: (() => { const state = producerState(view.config); const policy = producerPolicy(view.config); const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(); return { openCases: policy.enabled ? state.cases.filter(c => c.status === 'open').length : 0, wouldDoToday: policy.enabled ? state.actions.filter(a => a.status === 'would-do' && Date.parse(a.at) >= today).length : 0, paused: state.paused }; })(),
     } as ProjectFacts['base'];
     for (const row of needs) addAttention(localAttention, row.stage === 'awaiting-user' ? (row.waitingFor === 'card' ? 'card' : 'answer') : row.stage === 'awaiting-review' ? 'review' : 'blocked', false, { project: id, tag: row.tag, text: row.unanswered?.[0]?.text ?? row.report?.question ?? row.report?.summary ?? row.why });
     for (const q of pendingQuotes.items) addAttention(localAttention, 'quotes', false, { project: id, tag: q.tag, text: q.service, target: 'spend' });
