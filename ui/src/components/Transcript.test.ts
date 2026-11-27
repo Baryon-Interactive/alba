@@ -156,6 +156,7 @@ describe('follow/pause rule, backwards paging and default tab selection', () => 
   it('defaults to Transcript for JSON stream runs and Raw log for plain-text runs, unless ?tab= is set', () => {
     const unknownUsage = { usage: { source: 'unknown' as const } };
     expect(resolveRunTab(null, hasJsonStream(unknownUsage, 'agy-cli'))).toBe('transcript');
+    expect(resolveRunTab(null, hasJsonStream(unknownUsage, 'agy-acp'))).toBe('transcript');
     expect(resolveRunTab(null, hasJsonStream(unknownUsage, 'claude-cli'))).toBe('transcript');
     expect(resolveRunTab(null, hasJsonStream(unknownUsage, 'codex-cli'))).toBe('transcript');
     expect(resolveRunTab(null, hasJsonStream(unknownUsage, 'script'))).toBe('log');

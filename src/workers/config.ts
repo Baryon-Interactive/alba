@@ -8,6 +8,7 @@ import { loadSkillsConfig, type SkillsRegistryConfig } from '../skills/registry.
 import { validateUsageLedgers, type UsageLedgerConfig } from '../library/config.ts';
 import { validateNotify, type NotifyConfig } from '../notify/config.ts';
 import { parseCodexAppFlags } from './adapters/codex-app.ts';
+import { parseAgyAcpFlags } from './adapters/agy-acp.ts';
 
 /** Where a worker's quota is read from. No secrets here: a command may read them from wherever it likes. */
 export interface CommandQuota {
@@ -60,7 +61,9 @@ export interface LaunchTemplate {
 export const ENV_PLACEHOLDERS = ['skill_names', 'skill_allow', 'tunnel_port'];
 export const PLACEHOLDERS = ['cwd', 'prompt_file', 'last_file', 'model', 'log', 'git_dir', 'worktree_git_dir', 'session_id', 'tunnel_port'] as const;
 
-export const LIVE_MESSAGE_ENGINES = new Set(['claude-cli', 'agy-cli', 'codex-app']);
+export const LIVE_MESSAGE_ENGINES = new Set(['claude-cli', 'agy-cli', 'codex-app', 'agy-acp']);
+/** Engines whose driver steers a running turn itself (`turn/steer`, another ACP `session/prompt`). */
+const STEER_ENGINES = new Set(['codex-app', 'agy-acp']);
 
 /** Whether this worker uses live mid-run message delivery (local runs only, unless switched off with `live_messages: false`). */
 export function liveMessagesEnabled(worker: Pick<WorkerConfig, 'engine' | 'live_messages' | 'host'> | undefined): boolean {
@@ -74,9 +77,9 @@ export function sayDeliveryMode(worker: Pick<WorkerConfig, 'engine' | 'live_mess
   if (isRemote || worker?.host) return 'file';
   if (worker) {
     if (!liveMessagesEnabled(worker)) return 'file';
-    return worker.engine === 'codex-app' ? 'steer' : 'live';
+    return STEER_ENGINES.has(worker.engine) ? 'steer' : 'live';
   }
-  if (fallbackEngine === 'codex-app') return 'steer';
+  if (fallbackEngine && STEER_ENGINES.has(fallbackEngine)) return 'steer';
   if (fallbackEngine === 'claude-cli' || fallbackEngine === 'agy-cli') return 'live';
   return 'file';
 }
@@ -115,7 +118,7 @@ export interface WorkerConfig {
   trip_minutes?: number;             // how long such a pause lasts before one more run may try (default 60)
   max_resumes?: number;              // consecutive capacity resumes before failing (default 3)
   resume_backoff_minutes?: number[]; // waits before each resume; the last value repeats (default [1, 5, 15])
-  live_messages?: boolean;           // mid-run message delivery (default true for claude-cli, agy-cli, codex-app; ignored for others)
+  live_messages?: boolean;           // mid-run message delivery (default true for claude-cli, agy-cli, codex-app, agy-acp; ignored for others)
 }
 
 export interface WorkersFile {
@@ -241,7 +244,7 @@ function validateWorker(raw: unknown, where: string, warnings: string[] = []): W
   if (LIVE_MESSAGE_ENGINES.has(engine)) {
     worker.live_messages = raw.live_messages === undefined ? true : raw.live_messages;
   } else if (raw.live_messages !== undefined) {
-    warnings.push(`${where}: "live_messages" is ignored for engine "${engine}" (only claude-cli, agy-cli and codex-app support live message delivery).`);
+    warnings.push(`${where}: "live_messages" is ignored for engine "${engine}" (only claude-cli, agy-cli, codex-app and agy-acp support live message delivery).`);
   }
   if (raw.max_resumes !== undefined) {
     if (typeof raw.max_resumes !== 'number' || !Number.isInteger(raw.max_resumes) || raw.max_resumes < 0 || raw.max_resumes > 50) fail('{where}: "max_resumes" must be a whole number from 0 to 50.', { where });
@@ -292,6 +295,13 @@ function validateWorker(raw: unknown, where: string, warnings: string[] = []): W
     const shell = /^(powershell|pwsh|cmd|bash|sh|zsh)(\.exe)?$/i.test((l.program as string).split(/[\\/]/).pop() ?? '');
     if (worker.engine === 'codex-cli' && shell && !args.includes('{engine_flags}') && !args.includes('exec') && !(session && session.new.includes('exec') && session.resume.includes('exec'))) {
       fail('{where}: engine codex-cli adds "--json" right after "exec" in the arguments, and "program" is a shell with no "exec" in "args" (a wrapper script?): the shell would get "--json" as its own argument. Start codex itself with "exec" in "args", or put the entry "{engine_flags}" in "args" where the flags of codex go and have the wrapper pass them on to "codex exec".', { where: here });
+    }
+    if (worker.engine === 'agy-acp') {
+      parseAgyAcpFlags(args, `${here}.args`);
+      if (session) {
+        parseAgyAcpFlags(session.new, `${here}.session.new`);
+        parseAgyAcpFlags(session.resume, `${here}.session.resume`);
+      }
     }
     if (worker.engine === 'codex-app') {
       parseCodexAppFlags(args, `${here}.args`);

@@ -14,6 +14,7 @@ export const ENGINE_MOUNTS: Record<string, string[]> = {
   'codex-cli': ['.agents/skills'],
   'grok-cli': ['.agents/skills'],
   'agy-cli': ['.agents/skills'],
+  'agy-acp': ['.agents/skills'],
   'claude-cli': ['.claude/skills'],
   opencode: ['.opencode/skills'],
 };

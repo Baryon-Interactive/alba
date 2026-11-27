@@ -48,6 +48,16 @@ Alba resolves the targets once and sends in tag order. Each result gives the tag
 | Verified on CLI | `codex-cli 0.167.2`: verified `codex app-server --help` and generated the protocol schema with `codex app-server generate-ts` (`initialize`/`initialized`, `thread/start`, `thread/resume`, `turn/start`, `turn/steer`, `item/started`, `item/completed`, `turn/completed`, `thread/tokenUsage/updated`, `error`). |
 | Fallback | `codex-cli` (`codex exec --json`) remains unchanged and file-only; Codex exec hooks are not used because they require user-level trust hashes in `~/.codex/config.toml`. |
 
+### Antigravity over ACP (`agy-acp`)
+
+| Property | Detail |
+|---|---|
+| Mechanism | Alba launches `src/workers/adapters/agy-acp-run.mjs` under Node. The driver keeps one `agy acp` session over JSON-RPC on stdio and polls `.alba/inbox.md` once per second. No hooks are installed. |
+| When a message lands | While a turn runs, as another `session/prompt` (`via: steer`): agy answers the running prompt with `end_turn` at once and continues the work under the new one. After a turn ends, as a new `session/prompt` (`via: turn`). The driver waits 3 seconds after the last turn for late messages before it closes the session. |
+| Installed where | Nothing in the worktree except `.alba/inbox-delivered` and the claim markers. Never writes to `~/.gemini` or the person's agy settings. |
+| Verified on CLI | Antigravity CLI `1.5.18`: a real `agy acp` session took a steering prompt during a 20-second command and followed it in its final message. |
+| Fallback | `live_messages: false` or a remote worker: file inbox only. |
+
 ### Other engines and remote runs
 
 | Engine / mode | Delivery mode | Notes |
@@ -58,7 +68,7 @@ Alba resolves the targets once and sends in tag order. Each result gives the tag
 
 ## Message framing and size cap
 
-When a message is delivered by a hook or steered into `codex-app`, each unread, undelivered entry is framed oldest first:
+When a message is delivered by a hook or steered into `codex-app` or `agy-acp`, each unread, undelivered entry is framed oldest first:
 
 ```text
 [alba message id=<id> from=<author> at=<ISO time>]
@@ -99,13 +109,13 @@ When a local run ends (for any end kind, including `report`, crashes, `quota`, `
 workers:
   - id: claude-main
     engine: claude-cli
-    live_messages: true    # default true for claude-cli, agy-cli, codex-app; false keeps file-only inbox
+    live_messages: true    # default true for claude-cli, agy-cli, codex-app, agy-acp; false keeps file-only inbox
 ```
 
-- Default is `true` for `claude-cli`, `agy-cli`, and `codex-app`.
+- Default is `true` for `claude-cli`, `agy-cli`, `codex-app`, and `agy-acp`.
 - Setting `live_messages: false` disables hook/steering delivery and keeps the file-only inbox.
 - Setting `live_messages` on any other engine is ignored with a configuration warning.
-- `alba say` (CLI and `POST /api/orders/:tag/say`) and the console's message box report how the message will travel for the current run: **`live`** (hook at next tool or model call), **`steer`** (`codex-app` direct steering), or **`file`** (worker reads `.alba/inbox.md` itself).
+- `alba say` (CLI and `POST /api/orders/:tag/say`) and the console's message box report how the message will travel for the current run: **`live`** (hook at next tool or model call), **`steer`** (`codex-app` and `agy-acp` direct steering), or **`file`** (worker reads `.alba/inbox.md` itself).
 
 ## `codex-app` configuration mapping
 

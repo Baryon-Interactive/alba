@@ -4,7 +4,7 @@
 
 An adapter supplies `id`, `structured`, `nativeResume`, `prepare(args, context)` and `usage(text, cut)` plus optional `finalMessagePrompt(worker, lastFile)` and restricted verifier hooks (`verifierArgs`, `verifierEnvironment`, `verifierServers`). Preparation returns command arguments, an optional `program` override (used when the adapter runs a Node driver such as `codex-app-run.mjs` instead of invoking the engine binary directly), and an environment with explicit removals. The context contains the worker, selected skills, state directory, prompt and report paths, optional worktree `cwd`, optional `inboxHook` script path, optional configured `program`, optional resumed session and whether execution is remote. Adapters own CLI flags, isolated engine configuration and text/JSON encoding conventions. The core owns worktrees, routing, quotas, report validation and state transitions.
 
-The built-in adapters are Codex CLI (`codex-cli`), Codex App Server (`codex-app`), Claude CLI (`claude-cli`), Antigravity CLI (`agy-cli`), OpenCode (`opencode`), Grok CLI (`grok-cli`) and `script`. The script adapter exports `ALBA_PROMPT_FILE` and `ALBA_LAST_FILE` and invokes the configured local command without a shell. See [the executable demo](../examples/demo/README.md).
+The built-in adapters are Codex CLI (`codex-cli`), Codex App Server (`codex-app`), Claude CLI (`claude-cli`), Antigravity CLI (`agy-cli`), Antigravity ACP (`agy-acp`, [below](#antigravity-over-acp-agy-acp)), OpenCode (`opencode`), Grok CLI (`grok-cli`) and `script`. The script adapter exports `ALBA_PROMPT_FILE` and `ALBA_LAST_FILE` and invokes the configured local command without a shell. See [the executable demo](../examples/demo/README.md).
 
 To add an engine, create an adapter module, register it, add representative protocol fixtures and exercise a real subprocess through launch and report ingestion. Preserve unknown usage when the engine supplies no numbers. Do not infer success from process exit. Session continuation must be explicitly supported. Keep secrets in environment lookups rather than project files.
 
@@ -48,6 +48,56 @@ The model comes from the worker entry (`model`, else `launch.model`). To plan or
 ### Report schema
 
 Ordinary `agy-cli` runs (not the read-only launches above) also pass `--json-schema <state_dir>/agy/report.schema.json`. The file is written from `src/workers/adapters/agy-report-schema.ts`: the report fields of [the structured report](workflow/002-orders-and-stages.md#4-structured-report) with `status` and `summary` required. Gemini accepts only an OpenAPI subset, so every array names its items and every object its properties; otherwise agy fails with `400 INVALID_ARGUMENT ... missing field`. agy checks the final answer against the schema and prints it as the result's `structured_output`; `parseStreamLog` turns that object into a report block, so `validateReport` still gives the exact error for a wrong value. The run prompt tells the worker that its last answer is the report object. `--json-schema off` in `launch.args` removes the flag; a template that already names another schema file keeps it.
+`agy-acp` runs do not use it: ACP has no schema option, so their report stays the text block.
+
+`agy-acp` workers have no read-only launch, so phases and checks that need one choose other workers.
+
+## Antigravity over ACP (`agy-acp`)
+
+Engine `agy-acp` runs the same official `agy` (1.5.18 or later) as an Agent Client Protocol server, `agy acp`, instead of `agy -p`. Alba starts `src/workers/adapters/agy-acp-run.mjs` under Node with a spec file (`<state_dir>/runs/<TAG>-<run>.agy-acp.json`). The driver speaks JSON-RPC 2.0 on agy's stdin and stdout and prints agy-cli's `stream-json` events. Usage, failure classification, the live view, the transcript and session resume therefore work as for `agy-cli`.
+
+```yaml
+workers:
+  - id: agy-acp
+    engine: agy-acp
+    model: gemini-4-neon-high
+    launch:
+      program: agy            # or the full path of agy.exe
+      args: []
+```
+
+| Step | What the driver does |
+|---|---|
+| Start | `agy acp --dangerously-skip-permissions --add-dir <prompt folder> [--add-dir ...] [--agent <name>] [--sandbox]` in the order's worktree. |
+| Session | `initialize` (no file system or terminal capabilities), then `session/new` with the worktree as `cwd`. On a resumed run: `session/resume` with the saved conversation id. If agy does not offer resume, or resume fails, it falls back to `session/load` and drops the replayed history. An unknown id ends the run with `could not resume conversation <id>: Session not found`, which Alba reads as a lost session. |
+| Model | `session/set_model` with the worker's model (`model`, else `launch.model`, else `--model` in `launch.args`). agy ids carry the thinking level, for example `gemini-3.8-flash-low`. An unknown id ends the run with `invalid model selection ...: Unknown model ID`. |
+| Prompt | One `session/prompt`: `Read the UTF-8 file <prompt file> in full and follow it exactly.` |
+| Permissions | agy approves tool calls itself (`--dangerously-skip-permissions`). Any `session/request_permission` that still arrives gets the `allow_always` option, else `allow_once`, else the first option, and is logged as a `permission` event. |
+| Questions | A question from the agent or a subagent (`ask_question`) ends agy's turn with the call still pending. The driver answers it with a new prompt: no person is available, decide yourself, take the recommended option, and note the question and the decision in the report. It sends at most five such answers per run. Other agent requests are refused with the same note. |
+| Live messages | Every second the driver claims waiting `.alba/inbox.md` entries and sends them as another `session/prompt`. While a turn runs, agy ends the current prompt and continues with the new one (`via: steer`). After a turn ends, the new prompt starts another turn (`via: turn`). The run ends 3 seconds after the last turn when no message is waiting. |
+| End | `session/close` stops the session's subagents and background tasks. The driver then closes stdin and waits up to 8 seconds for agy to exit before it ends the process tree. A run still going after 8 hours is cancelled with an error. SIGTERM, SIGINT and SIGHUP cancel the prompt and end agy at once. |
+
+Events the driver prints:
+
+- `init` with the session id as `conversation_id`, `init.model`, `init.transport: "acp"`, `init.agy_version` and `init.resumed`.
+- `step_update` with `step_type`:
+  - `user_input`, with an extra `source`: `prompt`, `steer`, `turn` or `answer`.
+  - `agent_response`, with `text_delta` while agy streams.
+  - `thinking`.
+  - `tool`, using agy's own tool names and parameters: `run_command`, `write_file`, `read_file` and so on.
+- `result` with `status`, `response`, `error`, `num_turns` and `usage`. `response` is the agent's text after its last tool call, `num_turns` counts the prompts, and `usage` is the sum over all prompts. The result's `response` is also written to `last_file`.
+
+A tool step ends as `DONE`, `ERROR`, or `CANCELLED` when it was still open at the end. Each answered `session/prompt` adds a finished `agent_response` step that carries the prompt's usage. ACP's `inputTokens` leave out the cached part, so the driver reports `input_tokens = inputTokens + cachedReadTokens` to match agy-cli, where the total is input plus output.
+
+agy's context reports (`usage_update`) appear as `{"event":"context_usage","context_usage":{"used":..,"size":..}}`. Permission answers appear as `permission` events and refused agent requests as `client_request` events. The agy parsers skip all three.
+
+`launch.args` accept agy-cli's own flags:
+
+- `--model` and `--add-dir` are applied as described above.
+- `--agent`, `--sandbox`, `--disable-telemetry` and `--include-default-customizations` are passed to `agy acp`.
+- `-p`, `--output-format`, `--print-timeout`, `--conversation`, `--dangerously-skip-permissions` and `--disable-slash-commands` are ignored.
+
+Any other flag is refused when the configuration loads. Role MCP servers are not mounted, as for `agy-cli`. Skills go to `.agents/skills`.
 
 ## Process environment
 
