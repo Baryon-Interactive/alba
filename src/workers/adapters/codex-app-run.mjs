@@ -281,7 +281,7 @@ function readAckIds(file) {
   }
 }
 
-function claimWaitingInbox(worktree) {
+export function claimWaitingInbox(worktree) {
   const albaDir = path.join(worktree, '.alba');
   const inboxFile = path.join(albaDir, 'inbox.md');
   if (!existsSync(inboxFile)) return [];
@@ -315,7 +315,7 @@ function claimWaitingInbox(worktree) {
   return claimed;
 }
 
-function recordDelivered(worktree, messages, via) {
+export function recordDelivered(worktree, messages, via) {
   const file = path.join(worktree, '.alba', 'inbox-delivered');
   mkdirSync(path.dirname(file), { recursive: true });
   const at = new Date().toISOString();

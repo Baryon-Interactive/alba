@@ -10,6 +10,7 @@ The run page shows a live phase, current command and elapsed time, plan, token c
 | `claude-cli` | `--output-format stream-json --verbose`: assistant text, tool calls/results, session ids, input/output/cache usage and final reports. Repeated failing tools feed the loop detector. |
 | `grok-cli` | `--output-format streaming-json`: tool calls, text, end usage and errors when emitted. |
 | `agy-cli` | `--output-format stream-json`: tool steps (`run_command` counts as a command), agent text, per-step usage, the conversation id and the result's error. |
+| `agy-acp` | `agy acp` via `agy-acp-run.mjs`: the same stream-json events as `agy-cli`, plus context-window reports (`context_usage`) and mid-turn message steering ([041](041-live-message-delivery.md)). |
 | `claude-session` | A person starts this card-only session; alba cannot redirect its output. Where a stream file is supplied, assistant/tool events can be read; otherwise the log tail and growth, and the progress receipt, are used. |
 
 The installed command help was checked for each engine. JSON event lines get a receipt timestamp because Codex does not provide one. Unknown events are ignored apart from liveness. A partial last line is held until its newline arrives. Older plain-text logs remain supported. Transient and quota classifiers inspect stderr and JSON error events; loop detection prefers events when present. A configured `dispatch.long_commands` match is waiting for that command until it completes, without being classified as a stall. Other commands do not get this exemption.
@@ -27,7 +28,7 @@ reply <outbox id>
 Message text
 ```
 
-The `reply` line is optional. On local `claude-cli`, `agy-cli` and `codex-app` runs (unless `live_messages: false`), Alba delivers waiting inbox entries mid-run via engine hooks or `turn/steer` and records each delivery in `.alba/inbox-delivered` ([041](041-live-message-delivery.md)). After following an entry, the worker appends its id on a line of `.alba/inbox-ack`. The thread shows `sent` → `delivered` (with `via`: `hook`, `steer`, or `turn`) → `read` (acknowledged, inbox opened, or model activity after `delivered_at`) → `answered` (an outbox entry whose `reply` names its inbox id), plus `requeued` (carried forward as a queued `message` action when a local run ends before delivery) and `dropped` (when the order is already `merged`, `cancelled`, or `dropped`). Old `seen <time>` entries remain readable.
+The `reply` line is optional. On local `claude-cli`, `agy-cli`, `codex-app` and `agy-acp` runs (unless `live_messages: false`), Alba delivers waiting inbox entries mid-run via engine hooks, `turn/steer` or another ACP `session/prompt` and records each delivery in `.alba/inbox-delivered` ([041](041-live-message-delivery.md)). After following an entry, the worker appends its id on a line of `.alba/inbox-ack`. The thread shows `sent` → `delivered` (with `via`: `hook`, `steer`, or `turn`) → `read` (acknowledged, inbox opened, or model activity after `delivered_at`) → `answered` (an outbox entry whose `reply` names its inbox id), plus `requeued` (carried forward as a queued `message` action when a local run ends before delivery) and `dropped` (when the order is already `merged`, `cancelled`, or `dropped`). Old `seen <time>` entries remain readable.
 
 A worker can append a complete JSON line to `.alba/outbox.jsonl`:
 

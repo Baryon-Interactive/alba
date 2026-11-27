@@ -158,6 +158,7 @@ Where each engine reads (each found by running that engine on a worktree with on
 | `claude-cli` | `.claude/skills`, `$CLAUDE_CONFIG_DIR/skills` | Both the worktree's `.claude/skills` and the worker's isolated config `skills/` | Alba supplies a separate config directory and only explicitly named environment values; see [003](003-workers-and-quota.md#an-isolated-claude-cli-worker). |
 | `grok-cli` | `.agents/skills`, `.grok/skills` | `.agents/skills` | Only in a folder it **trusts**: without `--trust` it reads none of them. The worker's `launch.args` need `--trust` for skills to arrive (the worktree is one alba made for this order). |
 | `agy-cli` | `.agents/skills` (not yet confirmed with the probe skill) | `.agents/skills` | |
+| `agy-acp` | As `agy-cli` (the same agy, over ACP) | `.agents/skills` | |
 | `opencode` | `.agents/skills`, `.claude/skills`, `.opencode/skills` | `.opencode/skills` | `.agents` and `.claude` are "external" and can be switched off; `.opencode` stays. |
 | `claude` (cards) | – | – | A person starts the session; the card lists the skills. |
 

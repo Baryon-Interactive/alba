@@ -9,6 +9,7 @@ export const STRUCTURED_ENGINES: ReadonlySet<string> = new Set([
   'codex-cli',
   'claude-cli',
   'agy-cli',
+  'agy-acp',
   'opencode',
   'grok-cli',
 ]);

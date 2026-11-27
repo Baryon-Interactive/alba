@@ -890,6 +890,7 @@ export const zh: Record<string, string> = {
   '{where}: unsupported sandbox mode "{value}" for codex-app (allowed: read-only, workspace-write, danger-full-access).': '{where}：codex-app 不支持沙箱模式 "{value}"（仅支持 read-only、workspace-write、danger-full-access）。',
   '{where}: unsupported approval policy "{value}" for codex-app (allowed: untrusted, on-request, never).': '{where}：codex-app 不支持审批策略 "{value}"（仅支持 untrusted、on-request、never）。',
   '{where}: engine codex-app cannot map flag "{flag}" to codex app-server.': '{where}：codex-app 无法将参数 "{flag}" 映射到 codex app-server。',
+  '{where}: engine agy-acp cannot map flag "{flag}" to agy acp.': '{where}：agy-acp 无法将参数 "{flag}" 映射到 agy acp。',
   '{file}: "dispatch.commit_nudge_minutes" must be a whole number >= 0.': '{file}："dispatch.commit_nudge_minutes" 必须是大于等于 0 的整数。',
   'You have {n} changed files and no commit for {m} minutes: commit now (work in progress is fine), then go on.': '你有 {n} 个已改文件，并且 {m} 分钟没有提交：现在就提交（做到一半也可以），然后继续。',
   '{tag}: nudged twice to commit ({n} changed files, quiet for {m} min).': '{tag}：已提醒两次去提交（{n} 个已改文件，安静了 {m} 分钟）。',
