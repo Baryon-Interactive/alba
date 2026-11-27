@@ -3,12 +3,13 @@
  *   {"event":"init","conversation_id":"...","init":{"model":"...","cwd":"...","tools":[...]}}
  *   {"event":"step_update","step_update":{"conversation_id":"...","step_index":2,"state":"ACTIVE"|"DONE"|...,"step_type":"tool"|"agent_response"|"user_input"|"error_message",
  *     "tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"..."},"output":"..."},"text_delta":"...","usage":{...}}}
- *   {"event":"result","result":{"conversation_id":"...","status":"SUCCESS"|"ERROR","response":"...","error":"...","num_turns":1,"usage":{...}}}
+ *   {"event":"result","result":{"conversation_id":"...","status":"SUCCESS"|"ERROR","response":"...","error":"...","num_turns":1,"usage":{...},
+ *     "structured_output":{...}}}   (structured_output only with --json-schema, agy 1.5.18)
  * (agy 1.4.3 to 1.5.9). The conversation id resumes the run with `--conversation <id>`.
  */
 export interface AgyUsage { input_tokens?: number; output_tokens?: number; thinking_tokens?: number; cache_read_tokens?: number; total_tokens?: number }
 export interface AgyStep { conversationId?: string; index: number; state: string; type: string; tool?: string; target?: string; command?: string; parameters?: Record<string, unknown>; output?: string; exitCode?: number; durationSeconds?: number; textDelta?: string; message?: string; usage?: AgyUsage }
-export interface AgyResult { conversationId?: string; status: string; response: string; error: string; turns?: number; durationSeconds?: number; usage?: AgyUsage }
+export interface AgyResult { conversationId?: string; status: string; response: string; error: string; turns?: number; durationSeconds?: number; usage?: AgyUsage; /** The answer agy checked against `--json-schema` (agy 1.5.18). */ structured?: Record<string, unknown> }
 export type AgyEvent = { kind: 'init'; conversationId?: string; model?: string } | { kind: 'step'; step: AgyStep } | { kind: 'result'; result: AgyResult } | { kind: 'other' };
 
 const str = (v: unknown): string => typeof v === 'string' ? v : '';
@@ -32,7 +33,7 @@ export function agyEvent(raw: unknown): AgyEvent | undefined {
   }
   if (e.event === 'result') {
     const r = obj(e.result);
-    return { kind: 'result', result: { conversationId: str(r.conversation_id) || undefined, status: str(r.status), response: str(r.response) || str(r.result), error: str(r.error), turns: typeof r.num_turns === 'number' ? r.num_turns : undefined, ...(num(r.duration_seconds) !== undefined ? { durationSeconds: num(r.duration_seconds) } : {}), usage: usage(r.usage) } };
+    return { kind: 'result', result: { conversationId: str(r.conversation_id) || undefined, status: str(r.status), response: str(r.response) || str(r.result), error: str(r.error), turns: typeof r.num_turns === 'number' ? r.num_turns : undefined, ...(num(r.duration_seconds) !== undefined ? { durationSeconds: num(r.duration_seconds) } : {}), usage: usage(r.usage), ...(Object.keys(obj(r.structured_output)).length ? { structured: obj(r.structured_output) } : {}) } };
   }
   return { kind: 'other' };
 }

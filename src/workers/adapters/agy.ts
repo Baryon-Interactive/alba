@@ -1,17 +1,23 @@
 import path from 'node:path';
 import { t } from '../../i18n.ts';
 import { agyFailureKind, agyLine } from './agy-protocol.ts';
+import { writeAgyReportSchema } from './agy-report-schema.ts';
 import { writeAgyReadOnlyAgent } from './agy-workspace.ts';
 import { generic } from './generic.ts';
 import type { WorkerAdapter } from './types.ts';
 
 /**
  * The Antigravity CLI, run directly (official binary, its own Google sign-in; no OpenCode, gateway or other wrapper):
- * `agy -p "<prompt>" --output-format stream-json --dangerously-skip-permissions --print-timeout 8h --model <id> [--conversation <id>]`.
+ * `agy -p "<prompt>" --output-format stream-json --dangerously-skip-permissions --print-timeout 8h --json-schema <report schema> --model <id> [--conversation <id>]`.
  * agy parses flags Go-style, so every flag goes before any bare argument; `-p` takes the prompt as its value.
  */
 export const agy: WorkerAdapter = {
   ...generic, id: 'agy-cli', structured: true, nativeResume: true,
+  finalMessagePrompt(worker) {
+    const args = worker.launch?.args ?? [];
+    const off = args.some((a, i) => a === '--json-schema=off' || (a === '--json-schema' && args[i + 1] === 'off'));
+    return off ? '' : '\nagy checks your final answer against the report schema: make your last answer the report JSON object itself (the --- alba-report --- and --- end --- lines may be left out there).\n';
+  },
   /**
    * Read-only: a fresh custom agent in `<state_dir>/agy-read-only` (added with `--add-dir`; agy also finds agents there) with only
    * `read_file` and Alba's read-only search server for this worktree, and a session `--settings` file that denies commands, file
@@ -40,6 +46,11 @@ export const agy: WorkerAdapter = {
     if (!has('--dangerously-skip-permissions')) args.push('--dangerously-skip-permissions');
     // agy's own default is to wait for ever; a run that hangs is ended by the tool's run limits anyway, this is the engine's own bound.
     if (!has('--print-timeout')) args.push('--print-timeout', '8h');
+    // The final answer is the report, enforced by agy as JSON (result.structured_output); `--json-schema off` in the template opts out.
+    const schemaAt = args.findIndex(a => a === '--json-schema' || a.startsWith('--json-schema='));
+    const schemaValue = schemaAt < 0 ? undefined : args[schemaAt] === '--json-schema' ? args[schemaAt + 1] : args[schemaAt].slice('--json-schema='.length);
+    if (schemaValue === 'off') args.splice(schemaAt, args[schemaAt] === '--json-schema' ? 2 : 1);
+    else if (schemaAt < 0) args.push('--json-schema', writeAgyReportSchema(c.stateDir));
     const model = c.worker.model ?? c.worker.launch?.model;
     if (model) set('--model', model);
     if (c.resume) set('--conversation', c.resume);

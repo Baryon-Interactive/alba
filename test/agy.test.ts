@@ -92,9 +92,38 @@ test('agy prepare: flags go after the template, the prompt folder is added, a re
   const worker = validateWorkers({ workers: [{ id: 'a', engine: 'agy-cli', launch: { program: 'agy', model: 'gemini-x', args: [] } }] }, 'w.yaml').workers[0];
   const base = { worker, stateDir: 's', skills: [], env: {}, envUnset: [], promptFile: 'state/runs/T1-r1.prompt.md', lastFile: 'orders/T1.last.txt' };
   const fresh = agy.prepare([], base).args;
-  assert.deepEqual(fresh, ['-p', 'Read the UTF-8 file state/runs/T1-r1.prompt.md in full and follow it exactly.', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--print-timeout', '8h', '--model', 'gemini-x', '--add-dir', 'state/runs']);
-  const resumed = agy.prepare(['-p', 'go', '--output-format', 'text', '--print-timeout', '2h'], { ...base, resume: 'conv-9' }).args;
+  const schema = path.resolve('s', 'agy', 'report.schema.json').replace(/\\/g, '/');
+  assert.deepEqual(fresh, ['-p', 'Read the UTF-8 file state/runs/T1-r1.prompt.md in full and follow it exactly.', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--print-timeout', '8h', '--json-schema', schema, '--model', 'gemini-x', '--add-dir', 'state/runs']);
+  const resumed = agy.prepare(['-p', 'go', '--output-format', 'text', '--print-timeout', '2h', '--json-schema', 'off'], { ...base, resume: 'conv-9' }).args;
   assert.deepEqual(resumed, ['-p', 'go', '--output-format', 'stream-json', '--print-timeout', '2h', '--dangerously-skip-permissions', '--model', 'gemini-x', '--conversation', 'conv-9', '--add-dir', 'state/runs']);
+});
+
+test('agy report schema: the schema file lists the report statuses; structured output becomes the report block, also after a late error', () => {
+  const { dir } = tempOrders();
+  const worker = validateWorkers({ workers: [{ id: 'a', engine: 'agy-cli', launch: { program: 'agy', args: [] } }] }, 'w.yaml').workers[0];
+  const args = agy.prepare([], { worker, stateDir: dir, skills: [], env: {}, envUnset: [], promptFile: 'p/x.md', lastFile: 'l.txt' }).args;
+  const schema = JSON.parse(readFileSync(args[args.indexOf('--json-schema') + 1], 'utf8'));
+  assert.deepEqual(schema.required, ['status', 'summary']);
+  assert.ok(schema.properties.status.enum.includes('monitoring'));
+  // Gemini refuses an array without items or an object without properties (400 INVALID_ARGUMENT).
+  const walk = (node: any, at: string): void => {
+    if (node.type === 'array') { assert.ok(node.items, `${at} names its items`); walk(node.items, `${at}[]`); }
+    if (node.type === 'object') { assert.ok(node.properties, `${at} names its properties`); for (const [k, v] of Object.entries(node.properties)) walk(v, `${at}.${k}`); }
+  };
+  walk(schema, 'report');
+  assert.match(agy.finalMessagePrompt!(worker, 'l.txt'), /report JSON object/);
+  const off = validateWorkers({ workers: [{ id: 'b', engine: 'agy-cli', launch: { program: 'agy', args: ['--json-schema', 'off'] } }] }, 'w.yaml').workers[0];
+  assert.equal(agy.finalMessagePrompt!(off, 'l.txt'), '');
+  const report = { status: 'ready', summary: 'Done.', commits: ['abc1234'] };
+  const ok = parseStreamLog([
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: JSON.stringify(report) } }),
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: JSON.stringify(report), structured_output: report } }),
+  ].join('\n'));
+  assert.equal(ok.finalText, `--- alba-report ---\n${JSON.stringify(report)}\n--- end ---`);
+  const late = parseStreamLog(JSON.stringify({ event: 'result', result: { status: 'ERROR', response: JSON.stringify(report), structured_output: report, error: 'UNAVAILABLE' } }));
+  assert.match(late.finalText, /^--- alba-report ---/);
+  // Without --json-schema nothing changes: the response text is the final message.
+  assert.equal(parseStreamLog(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: 'plain' } })).finalText, 'plain');
 });
 
 test('detached agy: launch in the worktree with the headless flags, report read from the result, resume with --conversation', async () => {
@@ -157,6 +186,16 @@ test('order model: an order names its model for its own worker; a worker the ord
   await ran(other);
   const theirs = JSON.parse(readFileSync(other.proof, 'utf8'));
   assert.equal(theirs.args[theirs.args.indexOf('--model') + 1], 'gemini-test');
+});
+
+test('detached agy: the report comes from the schema-checked answer, with no report block in the text', async () => {
+  const ctx = setup('structured');
+  await ran(ctx);
+  const proof = JSON.parse(readFileSync(ctx.proof, 'utf8'));
+  assert.ok(proof.args.includes('--json-schema'));
+  const f = finishOf(ctx);
+  assert.equal(f.outcome, 'completed');
+  assert.equal(f.report?.status, 'ready'); assert.equal(f.report?.summary, 'Fake agy worker delivered');
 });
 
 test('agy: an error result after a complete report block is still the delivery; without a block the error decides', async () => {

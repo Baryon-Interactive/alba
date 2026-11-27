@@ -86,7 +86,8 @@ export function parseStreamLog(text: string, options: { cut?: boolean } = {}): S
 }
 
 /** A complete report block (begin and end markers, as in orders/report.ts), not a mention of the marker in the middle of a message. */
-const hasReportBlock = (text: string): boolean => { const at = text.lastIndexOf('--- alba-report ---'); return at >= 0 && text.indexOf('--- end ---', at) > at; };
+const REPORT_BEGIN = '--- alba-report ---', REPORT_END = '--- end ---';
+const hasReportBlock = (text: string): boolean => { const at = text.lastIndexOf(REPORT_BEGIN); return at >= 0 && text.indexOf(REPORT_END, at) > at; };
 
 /** Antigravity (`agy --output-format stream-json`): events keyed by `event`; the text of agent_response steps after the last tool is the final message. */
 function agyStep(log: StreamLog, e: AgyEvent): void {
@@ -106,12 +107,14 @@ function agyStep(log: StreamLog, e: AgyEvent): void {
       log.tokens = r.usage.total_tokens;
       log.usage = { input: r.usage.input_tokens, output: r.usage.output_tokens, cached: r.usage.cache_read_tokens };
     }
-    if (r.status === 'SUCCESS') { if (r.response) log.finalText = r.response; }
+    // With --json-schema the answer is the report object itself: written as a report block, so every reader of the final message gets one.
+    const structured = r.structured ? `${REPORT_BEGIN}\n${JSON.stringify(r.structured)}\n${REPORT_END}` : undefined;
+    if (r.status === 'SUCCESS') { if (structured) log.finalText = structured; else if (r.response) log.finalText = r.response; }
     else {
       // agy can end with an error after the final message is complete (seen 2026-11-16, AI3A: "Malformed function call: Function
       // call is empty" after a 5 h run whose response ended with a valid report block). A finished report block is the delivery;
       // only a message without one is cleared, so the error decides how the run ended.
-      const text = [r.response, log.finalText].find(hasReportBlock);
+      const text = [structured, r.response, log.finalText].find(t => t !== undefined && hasReportBlock(t));
       log.finalText = text ?? '';
       if (r.error) log.errors.push(r.error);
       if (r.status) log.stopReason = r.status.toLowerCase();
