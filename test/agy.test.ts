@@ -90,9 +90,10 @@ test('agy failures: region, sign-in, model and quota are told apart; a quota lin
 
 test('agy prepare: flags go after the template, the prompt folder is added, a resume names the conversation', () => {
   const worker = validateWorkers({ workers: [{ id: 'a', engine: 'agy-cli', launch: { program: 'agy', model: 'gemini-x', args: [] } }] }, 'w.yaml').workers[0];
-  const base = { worker, stateDir: 's', skills: [], env: {}, envUnset: [], promptFile: 'state/runs/T1-r1.prompt.md', lastFile: 'orders/T1.last.txt' };
+  const stateDir = tempOrders().dir;
+  const base = { worker, stateDir, skills: [], env: {}, envUnset: [], promptFile: 'state/runs/T1-r1.prompt.md', lastFile: 'orders/T1.last.txt' };
   const fresh = agy.prepare([], base).args;
-  const schema = path.resolve('s', 'agy', 'report.schema.json').replace(/\\/g, '/');
+  const schema = path.resolve(stateDir, 'agy', 'report.schema.json').replace(/\\/g, '/');
   assert.deepEqual(fresh, ['-p', 'Read the UTF-8 file state/runs/T1-r1.prompt.md in full and follow it exactly.', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--print-timeout', '8h', '--json-schema', schema, '--model', 'gemini-x', '--add-dir', 'state/runs']);
   const resumed = agy.prepare(['-p', 'go', '--output-format', 'text', '--print-timeout', '2h', '--json-schema', 'off'], { ...base, resume: 'conv-9' }).args;
   assert.deepEqual(resumed, ['-p', 'go', '--output-format', 'stream-json', '--print-timeout', '2h', '--dangerously-skip-permissions', '--model', 'gemini-x', '--conversation', 'conv-9', '--add-dir', 'state/runs']);
