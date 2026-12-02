@@ -53,3 +53,17 @@ test('queue on a held order releases it (and queues it when it had ended)', () =
   assert.equal(f.orders.stage(f.orders.get('R1')).stage, 'queued');
   assert.equal(f.orders.get('R1').actions.at(-1)!.kind, 'release');
 });
+
+test('an order whose last run sat on a worker that is now turned off resumes on the order\'s own worker', () => {
+  const f = fixture();
+  startRun(f, 'R1', 'codex-metered');
+  f.orders.runEnd('R1', 'failed');
+  f.orders.update('R1', { worker: 'claude-sonnet' });
+  const before = tick(f.project, f.orders, f.workers, f.probes, { record: false });
+  assert.equal(before.report.moves.find(m => m.tag === 'R1')?.worker, 'codex-metered', 'an enabled last worker still resumes its own session');
+  const launch = (program: string) => ({ template: program, program, args: ['{prompt_file}'] });
+  const off = validateWorkers({ workers: [{ id: 'codex-metered', engine: 'codex-cli', enabled: false, launch: launch('codex') }, { id: 'claude-sonnet', engine: 'claude-cli', launch: launch('claude') }] }, 'w.yaml');
+  const after = tick(f.project, f.orders, off, f.probes, { record: false });
+  assert.equal(after.report.moves.find(m => m.tag === 'R1')?.worker, 'claude-sonnet');
+  assert.ok(!after.report.problems.some(p => p.tag === 'R1'), 'no "nobody can take it" problem');
+});
