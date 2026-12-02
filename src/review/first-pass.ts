@@ -1,3 +1,4 @@
+import { branchTipsOnce } from '../run/branch-tips.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -427,6 +428,7 @@ export function runFirstPass(ctx: RunContext): void {
   pollFirstPasses(ctx);
   const cfg = project.first_pass;
   if (!cfg || cfg.mode === 'off') return;
+  const tips = branchTipsOnce();
 
   for (const doc of orders.all()) {
     const tag = doc.order.tag;
@@ -441,8 +443,9 @@ export function runFirstPass(ctx: RunContext): void {
     const trial = latestAcceptanceTrial(orders, tag);
     if (trial && trial.report === report.seq && trial.status === 'waiting') continue;
 
+    // One `for-each-ref` for the whole pass instead of a `rev-parse` per order (src/run/branch-tips.ts).
     let commit: string;
-    try { commit = reviewGit(project.root, 'rev-parse', '--verify', `refs/heads/${doc.order.branch}^{commit}`); }
+    try { const tip = tips.tip(project.root, doc.order.branch); if (!tip) continue; commit = tip; }
     catch { continue; }
 
     const acceptance = readOrderAcceptance(project, tag);

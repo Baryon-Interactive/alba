@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { stringify } from 'yaml';
 import { loadMachines, validateMachines } from '../src/machines/config.ts';
-import { hostCheckCommand, machineCommand, machineProblems, machinesView, probeMachines, type MachineView } from '../src/machines/probe.ts';
+import { hostCheckCommand, machineCommand, machineProblems, machinesView, probeMachines, withHardKill, type MachineView } from '../src/machines/probe.ts';
 import { capabilityCommand } from '../src/machines/capabilities.ts';
 import { readStateJson } from '../src/orders/state-files.ts';
 import { systemProbes, tick } from '../src/tick/gather.ts';
@@ -173,4 +173,29 @@ test('live Windows probe preserves argv and bounds service processes', { skip: p
   } finally {
     if (existsSync(pidFile)) { try { process.kill(Number(readFileSync(pidFile, 'utf8'))); } catch { /* already stopped */ } }
   }
+});
+
+test('a machine probe is stopped by its own watchdog even while the caller\'s event loop is blocked', async () => {
+  const { execFile } = await import('node:child_process');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const os = await import('node:os');
+  const run = (argv: string[]) => new Promise<{ code: number | string | null; stdout: string }>(resolve => {
+    execFile(argv[0], argv.slice(1), { encoding: 'utf8', windowsHide: true }, (error, stdout) => resolve({ code: error ? (error as { code?: number | string }).code ?? null : 0, stdout }));
+  });
+  // A finished probe passes its output and exit code through.
+  const ok = await run(withHardKill([process.execPath, '-e', 'process.stdout.write("end" + String.fromCharCode(10))'], 30));
+  assert.deepEqual(ok, { code: 0, stdout: 'end\n' });
+  // A hung probe (an ssh that never answers): the caller blocks its loop past the limit, as a long synchronous tick does.
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'alba-watchdog-'));
+  try {
+    const pidFile = path.join(dir, 'pid');
+    const hung = run(withHardKill([process.execPath, '-e', `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000)`], 1));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 4000);
+    const started = Date.now();
+    const result = await hung;
+    assert.equal(result.code, 124);
+    assert.ok(Date.now() - started < 3000, 'the watchdog had already stopped it');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    assert.throws(() => process.kill(pid, 0), 'the hung probe process is gone');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

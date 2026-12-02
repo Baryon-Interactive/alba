@@ -104,13 +104,31 @@ export function baseRefOf(project: ProjectConfig): string {
   return ref;
 }
 
-export function git(cwd: string, args: string[]): string {
+export function git(cwd: string, args: string[], timeoutMs = 120000): string {
   try {
-    return withGitLockRetrySync(() => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 120000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+    return withGitLockRetrySync(() => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: timeoutMs, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }));
   } catch (e) {
-    const err = e as { stderr?: Buffer | string; message: string };
-    return fail('git {args} failed: {why}', { args: args.join(' '), why: String(err.stderr ?? err.message).trim().split('\n')[0] });
+    return fail('git {args} failed: {why}', { args: args.join(' '), why: gitFailure(e, timeoutMs) });
   }
+}
+
+/** Lines git prints on the way to its work, not about why it stopped. */
+const PROGRESS = /^(Preparing worktree|Updating files:|Checking out files:|HEAD is now at|Switched to|branch '.*' set up to track|Filtering content:)/;
+
+/**
+ * Why a git command failed, on one line: all of stderr except progress lines (joined with " | "), and that it was stopped when
+ * it ran out of time. `git worktree add` prints "Preparing worktree ..." first; keeping only the first line hid the real cause.
+ */
+export function gitFailure(e: unknown, timeoutMs?: number): string {
+  const err = e as { stderr?: Buffer | string; message?: string; code?: string; signal?: string | null; status?: number | null };
+  const lines = String(err.stderr ?? '').split(/\r?\n/).map(l => l.replace(/\r/g, '').trim()).filter(Boolean);
+  const reasons = lines.filter(l => !PROGRESS.test(l));
+  const parts = reasons.length ? reasons : lines;
+  const timedOut = err.code === 'ETIMEDOUT' || (!!err.signal && err.status === null);
+  if (timedOut) parts.push(timeoutMs ? `stopped after ${Math.round(timeoutMs / 1000)} s without finishing` : `stopped (${err.signal ?? err.code})`);
+  if (!parts.length) parts.push(err.status != null ? `exit code ${err.status}` : String(err.message ?? e).trim().split(/\r?\n/)[0]);
+  const why = parts.join(' | ');
+  return why.length > 2000 ? `${why.slice(0, 2000)}…` : why;
 }
 
 const gitOk = (cwd: string, args: string[]): boolean => {
@@ -122,6 +140,9 @@ export function checkBaseRef(project: ProjectConfig, ref: string): void {
   if (!gitOk(project.root, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])) fail('Base ref {ref} does not exist in {root}; set "dispatch.base_ref" in the project file to the branch work starts from.', { ref, root: project.root });
 }
 
+/** How long a worktree checkout may take before it is abandoned and cleaned up. */
+const CHECKOUT_TIMEOUT_MS = 15 * 60 * 1000;
+
 /** Creates the worktree if it is missing; reuses it if it already is on the right branch. Returns whether it was created. */
 export function ensureWorktree(project: ProjectConfig, plan: WorktreePlan): { created: boolean } {
   checkBaseRef(project, plan.baseRef);
@@ -131,16 +152,18 @@ export function ensureWorktree(project: ProjectConfig, plan: WorktreePlan): { cr
     return { created: false };
   }
   const branchExists = gitOk(project.root, ['show-ref', '--verify', '--quiet', `refs/heads/${plan.branch}`]);
-  if (!plan.sparse?.length) {
-    git(project.root, branchExists ? ['worktree', 'add', plan.path, plan.branch] : ['worktree', 'add', '-b', plan.branch, plan.path, plan.baseRef]);
-    return { created: true };
-  }
   const createdBranch = !branchExists;
   const workers = project.dispatch.checkout_workers || 4;
   try {
+    if (!plan.sparse?.length) {
+      // A full checkout of a large repository on a busy machine can take minutes. A git killed half way leaves a
+      // worktree with an incomplete index that the next tick would reuse, so allow it time and clean up on failure.
+      git(project.root, branchExists ? ['worktree', 'add', plan.path, plan.branch] : ['worktree', 'add', '-b', plan.branch, plan.path, plan.baseRef], CHECKOUT_TIMEOUT_MS);
+      return { created: true };
+    }
     git(project.root, branchExists ? ['worktree', 'add', '--no-checkout', plan.path, plan.branch] : ['worktree', 'add', '--no-checkout', '-b', plan.branch, plan.path, plan.baseRef]);
     git(plan.path, ['sparse-checkout', 'set', '--cone', ...plan.sparse]);
-    git(plan.path, ['-c', `checkout.workers=${workers}`, 'checkout']);
+    git(plan.path, ['-c', `checkout.workers=${workers}`, 'checkout'], CHECKOUT_TIMEOUT_MS);
     return { created: true };
   } catch (error) {
     try { git(project.root, ['worktree', 'remove', '--force', '--force', plan.path]); } catch { /* may not be registered or partially removed */ }

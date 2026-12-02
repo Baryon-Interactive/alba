@@ -3,6 +3,7 @@ import type { MergeReadiness, ReadinessOverlap } from '../api/types.ts';
 import type { ProjectConfig } from '../config.ts';
 import { UserError, fail } from '../i18n.ts';
 import { baseRefOf } from '../run/worktree.ts';
+import { parseBranchTips } from '../run/branch-tips.ts';
 
 /** How many overlapping paths to name for one other order. */
 const OVERLAP_FILES = 10;
@@ -68,12 +69,30 @@ const gitOk = (probe: ReadinessProbe, repo: string, args: string[]): string => {
   return r.stdout;
 };
 
-const headOf = (probe: ReadinessProbe, repo: string, ref: string, missing: () => never): string => {
-  const r = probe.git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-  const sha = r.stdout.trim();
-  if (r.code !== 0 || sha === '') missing();
-  return sha;
+/** Resolves a ref to its commit, or undefined when it does not exist. */
+type Heads = (ref: string) => string | undefined;
+
+/**
+ * Every `refs/heads/*` tip from one `for-each-ref`, read on the first lookup; other refs (and a failed read) fall back to `rev-parse`.
+ * A request compares an order with every running peer: two `rev-parse` processes per peer were seconds each on a busy machine.
+ */
+const headsOf = (probe: ReadinessProbe, repo: string): Heads => {
+  let tips: Map<string, string> | null | undefined;
+  return ref => {
+    if (ref.startsWith('refs/heads/')) {
+      if (tips === undefined) {
+        const r = probe.git(repo, ['for-each-ref', '--format=%(objectname) %(refname)', 'refs/heads']);
+        tips = r.code === 0 ? parseBranchTips(r.stdout) : null;
+      }
+      if (tips) return tips.get(ref);
+    }
+    const r = probe.git(repo, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    const sha = r.stdout.trim();
+    return r.code === 0 && sha !== '' ? sha : undefined;
+  };
 };
+
+const headOf = (heads: Heads, ref: string, missing: () => never): string => heads(ref) ?? missing();
 
 /** Conflicted paths from `merge-tree --write-tree --name-only`. Messages, if a git still prints them, follow a blank line. */
 const conflictFiles = (stdout: string): string[] => {
@@ -100,14 +119,14 @@ interface Facts {
 /**
  * One entry per branch ref. It is reused only while both heads are the ones it was built from,
  * so a request does not merge again until the branch head or the base head moves.
- * Finding out whether they moved is two `rev-parse` calls; that is the whole of a cache hit.
+ * Finding out whether they moved is one `for-each-ref` per request; that is the whole of a cache hit.
  */
 const cache = new Map<string, Facts>();
 
-const facts = (probe: ReadinessProbe, repo: string, branch: string, baseRef: string): Facts => {
+const facts = (probe: ReadinessProbe, heads: Heads, repo: string, branch: string, baseRef: string): Facts => {
   const ref = branchRef(branch);
-  const branchHead = headOf(probe, repo, ref, () => fail('Branch "{branch}" does not exist, so merge readiness cannot be read.', { branch }));
-  const baseHead = headOf(probe, repo, baseRef, () => fail('Base ref "{ref}" does not exist, so merge readiness cannot be read.', { ref: baseRef }));
+  const branchHead = headOf(heads, ref, () => fail('Branch "{branch}" does not exist, so merge readiness cannot be read.', { branch }));
+  const baseHead = headOf(heads, baseRef, () => fail('Base ref "{ref}" does not exist, so merge readiness cannot be read.', { ref: baseRef }));
   const slot = `${repo}\0${ref}\0${baseRef}`;
   const hit = cache.get(slot);
   if (hit && hit.branchHead === branchHead && hit.baseHead === baseHead) return hit;
@@ -129,9 +148,9 @@ const facts = (probe: ReadinessProbe, repo: string, branch: string, baseRef: str
   return made;
 };
 
-const peerFacts = (probe: ReadinessProbe, repo: string, peer: ReadinessPeer): Facts | undefined => {
+const peerFacts = (probe: ReadinessProbe, heads: Heads, repo: string, peer: ReadinessPeer): Facts | undefined => {
   try {
-    return facts(probe, repo, peer.branch, peer.baseRef);
+    return facts(probe, heads, repo, peer.branch, peer.baseRef);
   } catch (e) {
     if (e instanceof UserError) return undefined;
     throw e;
@@ -140,12 +159,13 @@ const peerFacts = (probe: ReadinessProbe, repo: string, peer: ReadinessPeer): Fa
 
 /** Ahead, behind, conflicts and file overlaps for one order. Pure apart from the probe. */
 export function mergeReadiness(q: ReadinessQuery, probe: ReadinessProbe = systemReadiness): Omit<MergeReadiness, 'project'> {
-  const self = facts(probe, q.repo, q.branch, q.baseRef);
+  const heads = headsOf(probe, q.repo);
+  const self = facts(probe, heads, q.repo, q.branch, q.baseRef);
   const mine = new Set(self.files);
   const overlaps: ReadinessOverlap[] = [];
   for (const peer of q.peers) {
     if (peer.tag === q.tag || !peer.branch) continue;
-    const other = peerFacts(probe, q.repo, peer);
+    const other = peerFacts(probe, heads, q.repo, peer);
     if (!other) continue;
     const both = other.files.filter(f => mine.has(f)).slice(0, OVERLAP_FILES);
     if (both.length > 0) overlaps.push({ tag: peer.tag, files: both });

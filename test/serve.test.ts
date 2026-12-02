@@ -260,3 +260,22 @@ test('foreground ticks flush durable run events before publishing completion wit
     assert.ok(events.indexOf('run.end') < events.indexOf('tick.done'), events.join(','));
   } finally { stream.close(); }
 });
+
+test('a slow serve tick prints where its time went (dispatch and producer pass)', async () => {
+  const { config } = project();
+  const probes = { now: () => new Date(), isAlive: () => false, tail: () => '', head: () => '', readText: () => undefined, fileTime: () => undefined, runCommand: () => '[]', freeRamGb: () => 32, worktrees: () => [], gitActivity: () => ({}), spawnDetached: () => 1 } as unknown as Probes;
+  const printed: string[] = [];
+  const workers = validateWorkers({ workers: [{ id: 'fixture', engine: 'x', enabled: false }] }, 'workers.yaml');
+  const serve = startServe({ projects: [config], workers, port: 0, probes, everyMinutes: 0, maxDispatch: 0, print: line => printed.push(line), reloadConfigs: false, slowTickMs: 0 });
+  started.push(serve);
+  try {
+    serve.tickNow('schedule');
+    assert.ok(printed.some(line => /^tick \(schedule\) took \d+ s: dispatch \d+ s, producer pass \d+ s$/.test(line)), printed.join('\n'));
+    printed.length = 0;
+    const quiet = startServe({ projects: [project().config], workers, port: 0, probes, everyMinutes: 0, maxDispatch: 0, print: line => printed.push(line), reloadConfigs: false });
+    started.push(quiet);
+    quiet.tickNow('schedule');
+    assert.ok(!printed.some(line => / took \d+ s: dispatch/.test(line)), 'a quick tick prints no timing line');
+    await quiet.stop();
+  } finally { await serve.stop(); }
+});

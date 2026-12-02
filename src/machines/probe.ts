@@ -71,7 +71,7 @@ printf 'end\\n'`;
   }
   if ('local' in machine.connect) return command;
   const remote = machine.os === 'windows' ? command.join(' ') : command.map(shQuote).join(' ');
-  return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', machine.connect.ssh, remote];
+  return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3', machine.connect.ssh, remote];
 }
 
 function parseReading(output: string): Partial<MachineReading> {
@@ -96,9 +96,25 @@ export function hostCheckCommand(check: ServiceCheck): string[] {
 }
 type Run = (command: string[], timeoutSeconds: number) => Promise<string>;
 type ProbeRunner = Pick<Probes, 'now' | 'runCommand' | 'runCommandAsync'>;
-/** Probes run as child processes without blocking the event loop; the sync runner is only a fallback for injected fakes. */
+/**
+ * A probe command run under a watchdog process of its own that stops its whole process tree after `seconds` and exits 124.
+ * The caller's own timeout is a timer on its event loop: while a long synchronous tick holds that loop the timer cannot fire, and
+ * an `ssh` to a host that accepted the connection but never answered stayed for an hour. The watchdog does not depend on it.
+ */
+export function withHardKill(command: string[], seconds: number): string[] {
+  const script = 'const a=JSON.parse(process.argv[1]);const cp=require("node:child_process");'
+    + 'const c=cp.spawn(a.c[0],a.c.slice(1),{stdio:["ignore","pipe","pipe"],windowsHide:true});'
+    + 'c.stdout.pipe(process.stdout);c.stderr.resume();let over=false;'
+    + 'const t=setTimeout(()=>{over=true;try{if(process.platform==="win32")cp.spawnSync("taskkill",["/PID",String(c.pid),"/T","/F"],{windowsHide:true,stdio:"ignore",timeout:10000});else c.kill("SIGKILL")}catch{}process.exit(124)},a.s*1000);'
+    + 'c.on("error",()=>{clearTimeout(t);process.exit(127)});'
+    + 'c.on("close",code=>{if(over)return;clearTimeout(t);process.exitCode=code??1});';
+  return [process.execPath, '-e', script, JSON.stringify({ s: seconds, c: command })];
+}
+/** The watchdog's own grace: the caller's timeout only fires if the watchdog itself is stuck. */
+const WATCHDOG_GRACE_SECONDS = 10;
+/** Probes run as child processes without blocking the event loop, each under a hard-kill watchdog; the sync runner is only a fallback for injected fakes. */
 const runnerOf = (probes: ProbeRunner): Run => probes.runCommandAsync
-  ? (command, seconds) => probes.runCommandAsync!(command, seconds)
+  ? (command, seconds) => probes.runCommandAsync!(withHardKill(command, seconds), seconds + WATCHDOG_GRACE_SECONDS)
   : async (command, seconds) => probes.runCommand(command, seconds);
 async function reading(machine: Machine, run: Run, at: string): Promise<MachineReading> {
   const result: MachineReading = { id: machine.id, at, reachable: 'local' in machine.connect, disks: [], services: [] };
@@ -128,7 +144,7 @@ async function reading(machine: Machine, run: Run, at: string): Promise<MachineR
 /** What is installed on one machine. A failure is kept as `error` (generic text: runner errors may hold argv or private output). */
 export async function scanCapabilities(machine: Machine, probes: ProbeRunner, now = probes.now()): Promise<Capabilities> {
   const command = capabilityCommand(machine.os);
-  const argv = 'local' in machine.connect ? command : ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', machine.connect.ssh,
+  const argv = 'local' in machine.connect ? command : ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3', machine.connect.ssh,
     machine.os === 'windows' ? command.join(' ') : command.map(shQuote).join(' ')];
   try {
     const caps = parseCapabilities(await runnerOf(probes)(argv, 60), now.toISOString());
@@ -209,15 +225,20 @@ function selectedCapabilities(caps: Capabilities | undefined, engine?: string): 
     ...(ram_gb === undefined ? {} : { ram_gb }), ...(os_version === undefined ? {} : { os_version }) };
   return engine && engines?.[engine] ? { ...general, engines: { [engine]: engines[engine] } } : general;
 }
-const refreshing = new Set<string>();
+/** Projects whose machines are being probed, with when that began. One older than this is taken as lost and may start again. */
+const refreshing = new Map<string, number>();
+const REFRESH_LOST_MS = 10 * 60_000;
 /** For tick callers (board, API, routing): start a due probe in the background and return at once.
  * Ticks read the stored readings, so a slow or unreachable machine never stalls a page. One refresh per state dir at a time. */
 export function refreshMachines(project: ProjectConfig, probes: ProbeRunner, config: MachinesConfig): void {
   if (!config.machines.length) return;
   const key = project.state_dir;
-  if (refreshing.has(key)) return;
-  refreshing.add(key);
-  probeMachines(project, probes, { config }).catch(() => { /* readings stay stale; the page shows their age */ }).finally(() => refreshing.delete(key));
+  const began = refreshing.get(key);
+  const now = probes.now().getTime();
+  if (began !== undefined && now - began < REFRESH_LOST_MS) return;
+  refreshing.set(key, now);
+  probeMachines(project, probes, { config }).catch(() => { /* readings stay stale; the page shows their age */ })
+    .finally(() => { if (refreshing.get(key) === now) refreshing.delete(key); });
 }
 export function checkLabel(check: ServiceCheck): string {
   const [kind, value] = Object.entries(check)[0]; return `${kind}: ${Array.isArray(value) ? value.join(' ') : value}`;

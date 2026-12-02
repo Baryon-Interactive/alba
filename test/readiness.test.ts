@@ -1,3 +1,4 @@
+import { isSlowRead } from '../src/web/server.ts';
 import { zh as translated } from '../src/i18n-zh.ts';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -117,7 +118,7 @@ test('a cache hit does not merge again until a head moves', () => {
   const afterFirst = calls.length;
   const second = ask(dir, 'F1', 'feature', [], probe);
   const more = calls.slice(afterFirst);
-  assert.ok(more.length > 0 && more.every(a => a[0] === 'rev-parse'), `a cache hit ran ${more.map(a => a[0]).join(', ')}`);
+  assert.deepEqual(more.map(a => a[0]), ['for-each-ref'], `a cache hit ran ${more.map(a => a[0]).join(', ')}`);
   assert.deepEqual(second.files, first.files);
   assert.equal(second.ahead, first.ahead);
   write(dir, 'g.txt', 'g\n');
@@ -127,6 +128,18 @@ test('a cache hit does not merge again until a head moves', () => {
   assert.ok(calls.slice(afterSecond).some(a => a[0] === 'merge-tree'));
   assert.ok(third.files.includes('g.txt'));
   assert.equal(third.ahead, 2);
+});
+
+test('branch heads of the order and all its peers come from one for-each-ref, not a rev-parse each', () => {
+  const dir = init();
+  for (const b of ['mine', 'p1', 'p2', 'p3']) git(dir, 'branch', b);
+  const calls: string[][] = [];
+  const probe: ReadinessProbe = { git(repo, args) { calls.push(args); return systemReadiness.git(repo, args); } };
+  const peers = ['p1', 'p2', 'p3', 'gone'].map(b => ({ tag: b.toUpperCase(), branch: b, baseRef: 'refs/heads/main' }));
+  const r = ask(dir, 'M1', 'mine', peers, probe);
+  assert.equal(r.ahead, 0);
+  assert.equal(calls.filter(a => a[0] === 'for-each-ref').length, 1);
+  assert.equal(calls.filter(a => a[0] === 'rev-parse').length, 0);
 });
 
 test('GET /api/orders/:tag/readiness: a clean branch, an overlap, and 404 without a branch', async () => {
@@ -170,4 +183,13 @@ test('GET /api/orders/:tag/readiness: a clean branch, an overlap, and 404 withou
   const overlapped = await f.get('/api/orders/R1/readiness');
   assert.equal(overlapped.status, 200);
   assert.deepEqual(overlapped.body.overlaps, [{ tag: 'O2', files: ['a.txt'] }]);
+});
+
+test('merge readiness and diff reads go to the slow reader, so lists and pages never queue behind their git calls', () => {
+  assert.equal(isSlowRead('/api/orders/A1/readiness'), true);
+  assert.equal(isSlowRead('/api/orders/A1/diff'), true);
+  assert.equal(isSlowRead('/api/clean/plan'), true);
+  assert.equal(isSlowRead('/api/orders'), false);
+  assert.equal(isSlowRead('/api/orders/A1'), false);
+  assert.equal(isSlowRead('/api/overview/all'), false);
 });
