@@ -12,6 +12,7 @@ import { isSilentEnd } from '../run/end-reason.ts';
 import { importTable } from '../table/import.ts';
 import { classifyOrders } from '../routing/classify.ts';
 import { executeTick } from '../tick/execute.ts';
+import { runAcceptanceTrialsInBackground } from '../review/acceptance.ts';
 import { formatReport } from '../tick/plan.ts';
 import type { Board, ServerOptions } from '../web/server.ts';
 import { loadWorkers, type WorkersFile } from '../workers/config.ts';
@@ -91,6 +92,8 @@ export interface Serve {
  */
 export function startCoordinator(options: ServeOptions, board: Board): Serve {
   useFleetLock(options.fleetLock);
+  // An acceptance trial can run an hour of tests: automatic trials run in a detached child, so the tick keeps dispatching.
+  runAcceptanceTrialsInBackground((program, args, spawnOptions) => options.probes.spawnDetached(program, args, spawnOptions));
   const machineStoreFile = machineStorePath();
   for (const project of options.projects) bindProjectMachineStore(project, { file: machineStoreFile, everyMinutes: options.everyMinutes, print: options.print });
   const state: { lastTickAt?: string; lastExitCode?: number } = {};
@@ -489,6 +492,7 @@ export function startCoordinator(options: ServeOptions, board: Board): Serve {
     board.server.closeAllConnections();
     board.server.close();
     return Promise.allSettled([...stoppedSessions, ...chatting, ...measuring.values(), ...gating.values()]).then(() => {
+      runAcceptanceTrialsInBackground(undefined);
       for (const project of options.projects) unbindProjectMachineStore(project);
       closeMachineStores();
     });

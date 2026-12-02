@@ -1,14 +1,19 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ProjectConfig } from '../config.ts';
 import { acceptDesignChanges, DesignAcceptanceError, pinnedDesignChanges } from '../design/worker.ts';
-import { lockHeld, tryLock } from '../fs/lock.ts';
+import { lockHeld, lockOwner, tryLock, type LockProbes } from '../fs/lock.ts';
+import { tableStartedAt } from '../monitor/process.ts';
+import { stopProcessTreeVerified } from '../run/kill-tree.ts';
+import type { DetachedOptions } from '../run/spawn.ts';
 import { stateStore } from '../orders/backend.ts';
 import { writeFileAtomic } from '../orders/store.ts';
 import { checkIntake, intakeOutputDir } from '../design/docs.ts';
-import type { Orders } from '../orders/service.ts';
+import { Orders } from '../orders/service.ts';
 import type { OrderDoc } from '../orders/model.ts';
 import { matchCaptureRecipe } from '../capture/config.ts';
 import { formatCaptureRun, runCapture } from '../capture/run.ts';
@@ -345,19 +350,38 @@ export function runDeliveredIntakeCheck(project: ProjectConfig, orders: Orders, 
   return result;
 }
 
-/** Runs once for immutable delivery inputs; automatic callers delay interrupted Git retries. */
-export function trialAcceptance(project: ProjectConfig, orders: Orders, tag: string, force = false, override = false, retryIntervalMs = 0): AcceptanceTrial {
+type TrialInputs = ReturnType<typeof inputs>;
+interface TrialPlan { input: TrialInputs; result: AcceptanceTrial; record: () => AcceptanceTrial }
+
+/**
+ * What the inline trial and the background launch share: the inputs, the reuse of a finished trial for the same inputs (with
+ * the retry rules) and the lint gate. Returns a finished trial when nothing needs to run.
+ */
+function planTrial(project: ProjectConfig, orders: Orders, tag: string, force: boolean, override: boolean, retryIntervalMs: number, id?: string): { done: AcceptanceTrial } | TrialPlan {
   const input = inputs(project, orders, tag, override);
   const previous = latestAcceptanceTrial(orders, tag);
   if (!force && previous?.fingerprint === input.key && previous.status !== 'waiting') {
-    if (!previous.retryable || (retryIntervalMs > 0 && Date.now() - Date.parse(previous.at) < retryIntervalMs)) return previous;
+    if (!previous.retryable || (retryIntervalMs > 0 && Date.now() - Date.parse(previous.at) < retryIntervalMs)) return { done: previous };
   }
-  const result: AcceptanceTrial = { id: randomUUID(), fingerprint: input.key, report: input.report.seq, base: input.base, branch: input.branch, status: 'waiting', at: new Date().toISOString(), changed: input.changed, conflicts: [], steps: [], artifacts: [] };
+  const result: AcceptanceTrial = { id: id ?? randomUUID(), fingerprint: input.key, report: input.report.seq, base: input.base, branch: input.branch, status: 'waiting', at: new Date().toISOString(), changed: input.changed, conflicts: [], steps: [], artifacts: [] };
   const record = () => { if (result.status !== 'waiting' || previous?.reason !== result.reason || previous?.fingerprint !== result.fingerprint) orders.record(tag, 'accept-trial', { ...result }); return result; };
   const lint = deliveryChecks(project, input.doc, input.doc.order.worktree ?? project.root);
-  if (lint.some(i => !i.ok)) { result.reason = 'Delivery lint must pass before a trial.'; return record(); }
+  if (lint.some(i => !i.ok)) { result.reason = 'Delivery lint must pass before a trial.'; return { done: record() }; }
+  return { input, result, record };
+}
+
+const SLOT_BUSY = 'Another acceptance trial holds the project slot.';
+
+/**
+ * Runs once for immutable delivery inputs; automatic callers delay interrupted Git retries. Synchronous: it returns when every
+ * step has ended. `id` names the trial (and its scratch worktree) for a background child that was launched under that id.
+ */
+export function trialAcceptance(project: ProjectConfig, orders: Orders, tag: string, force = false, override = false, retryIntervalMs = 0, id?: string): AcceptanceTrial {
+  const planned = planTrial(project, orders, tag, force, override, retryIntervalMs, id);
+  if ('done' in planned) return planned.done;
+  const { input, result, record } = planned;
   const release = lock(project, 'trial', input.accept.parallel);
-  if (!release) { result.reason = 'Another acceptance trial holds the project slot.'; return record(); }
+  if (!release) { result.reason = SLOT_BUSY; return record(); }
   let resources = false, creationAttempted = false;
   const scratch = path.resolve(project.state_dir, 'acceptance', `trial-${result.id}`);
   const trialGit = (...args: string[]) => withGitLockRetrySync(() => timedGit(input.accept.git_timeout_minutes ?? 2, project.root, ...args));
@@ -475,12 +499,24 @@ export function acceptanceCard(project: ProjectConfig, orders: Orders, tag: stri
   return { tag: doc.order.tag, title: doc.order.title, href: `/p/${encodeURIComponent(project.id)}/orders/${encodeURIComponent(tag)}#acceptance`, pipelineRequired: pipeline, lint: lint ?? [], ...(trial ? { trial } : {}), ...(capture ? { capture } : {}), independent, independentRequired, changed: trial?.changed ?? [], images: [...images] };
 }
 
-/** Delivery entry points must keep a mechanical failure reviewable, even with missing Git metadata. */
+/** Automatic callers (delivery lint, ticks, producer intake) retry an interrupted trial with unchanged inputs at most this often. */
+const AUTOMATIC_RETRY_MS = 30 * 60 * 1000;
+
+/**
+ * Delivery entry points must keep a mechanical failure reviewable, even with missing Git metadata. Where background trials are
+ * on (`runAcceptanceTrialsInBackground`, the serve), the trial runs in a detached child and this returns at once.
+ */
 export function attemptAcceptance(project: ProjectConfig, orders: Orders, tag: string): AcceptanceTrial | undefined {
+  return attemptWith(project, orders, tag, () => backgroundSpawn
+    ? launchAcceptanceTrial(project, orders, tag, backgroundSpawn)
+    : trialAcceptance(project, orders, tag, false, false, AUTOMATIC_RETRY_MS));
+}
+
+function attemptWith(project: ProjectConfig, orders: Orders, tag: string, run: () => AcceptanceTrial): AcceptanceTrial | undefined {
   const doc = orders.get(tag);
   if (!acceptConfigFor(project, doc)) return undefined;
   try {
-    const trial = trialAcceptance(project, orders, tag, false, false, 30 * 60 * 1000);
+    const trial = run();
     applyTargetOutcome(project, orders, tag, trial);
     return trial;
   }
@@ -494,7 +530,176 @@ export function attemptAcceptance(project: ProjectConfig, orders: Orders, tag: s
 }
 
 export function runAcceptanceTrials(project: ProjectConfig, orders: Orders): void {
+  sweepBackgroundTrials(project, orders);
   for (const doc of orders.all()) if (acceptConfigFor(project, doc) && orders.stage(doc).stage === 'awaiting-review' && doc.reports.at(-1)?.status === 'ready') attemptAcceptance(project, orders, doc.order.tag);
+}
+
+/*
+ * Background trials. A trial can take an hour (a full test suite on a loaded host); run inline it would hold the serve's tick
+ * (and so all dispatch) for that long. With background trials on, an automatic trial is started as a detached child
+ * (`alba acceptance trial-run <TAG> --id <ID>`), which runs the same synchronous `trialAcceptance` and records the same
+ * `accept-step` / `accept-trial` events. The child survives a serve restart.
+ *
+ * Bookkeeping, under `state_dir/acceptance/background/`:
+ * - `<TAG>.json` (the marker): written by the launcher before the child starts, removed by the child when it is done.
+ * - `<TAG>.lock`: held by the child for its whole life (a pid lock, see fs/lock.ts).
+ * A marker whose lock is not held after the start grace, or whose child runs past its deadline (the sum of the step timeouts
+ * plus a margin), is an orphan: the child is stopped, its scratch worktree removed, and the trial recorded failed and
+ * `retryable`, so the usual retry rules start it again. A trial is never left running forever.
+ */
+
+/** Recorded on the `waiting` trial while the child runs (first-pass review and cards wait on it, as they did on an inline trial). */
+export const BACKGROUND_REASON = 'Acceptance trial is running in the background.';
+/** How long a launched child may take to start and take its lock before its marker counts as an orphan. */
+export const BACKGROUND_START_GRACE_MS = 10 * 60_000;
+
+export type TrialSpawn = (program: string, args: string[], options: DetachedOptions) => number;
+let backgroundSpawn: TrialSpawn | undefined;
+
+/** Automatic trials in this thread run in a detached child from now on (the serve turns this on); `undefined` runs them inline. */
+export function runAcceptanceTrialsInBackground(spawn: TrialSpawn | undefined): void { backgroundSpawn = spawn; }
+
+interface BackgroundMarker { id: string; tag: string; report: number; fingerprint: string; launched: string; deadline: string; actor: string }
+
+const backgroundDir = (project: ProjectConfig) => path.join(project.state_dir, 'acceptance', 'background');
+const backgroundName = (tag: string) => tag.replace(/[^A-Za-z0-9._-]/g, '_');
+const markerFile = (project: ProjectConfig, tag: string) => path.join(backgroundDir(project), `${backgroundName(tag)}.json`);
+const markerLock = (project: ProjectConfig, tag: string) => path.join(backgroundDir(project), `${backgroundName(tag)}.lock`);
+function readMarker(file: string): BackgroundMarker | undefined {
+  try { const marker = JSON.parse(readFileSync(file, 'utf8')) as BackgroundMarker; return marker && typeof marker.id === 'string' && typeof marker.tag === 'string' ? marker : undefined; }
+  catch { return undefined; }
+}
+/** A pid lock check that never blocks the tick on a process start-time lookup (the cached process table answers, or "alive"). */
+const markerProbes: LockProbes = {
+  alive: pid => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; } },
+  startedAt: tableStartedAt,
+  host: hostname(),
+  now: () => Date.now(),
+};
+
+/** The longest a trial may run: every step at its timeout, the Git commands at theirs, plus an hour for capture, target and slack. */
+function trialBudgetMs(accept: NonNullable<ProjectConfig['accept']>, intake: boolean): number {
+  const minutes = accept.steps.reduce((sum, step) => sum + step.timeout_minutes, intake ? 1 : 0) + (accept.git_timeout_minutes ?? 2) * 8 + 60;
+  return minutes * 60_000;
+}
+
+export interface BackgroundDeps {
+  /** Stops a child that ran past its deadline, with everything it started. */
+  stop(pid: number, launchedAt: string): void;
+}
+const defaultBackgroundDeps: BackgroundDeps = { stop: (pid, launchedAt) => { stopProcessTreeVerified(pid, undefined, { launchedAt }); } };
+
+/**
+ * Looks at the background trial of one order. Returns the trial (still `waiting`) while its child runs; otherwise clears the
+ * marker, first recovering an orphan (stopping a child past its deadline, removing its scratch worktree, recording a
+ * retryable failure), and returns undefined.
+ */
+function checkBackgroundTrial(project: ProjectConfig, orders: Orders, file: string, deps: BackgroundDeps): AcceptanceTrial | undefined {
+  const marker = readMarker(file);
+  if (!marker) { rmSync(file, { force: true }); return undefined; }
+  const lockFile = file.replace(/\.json$/, '.lock');
+  const held = lockHeld(lockFile, markerProbes), now = Date.now();
+  const latest = orders.resolveTag(marker.tag) ? latestAcceptanceTrial(orders, marker.tag) : undefined;
+  const placeholder = latest?.id === marker.id && latest.reason === BACKGROUND_REASON;
+  const running = (): AcceptanceTrial => latest ?? { id: marker.id, fingerprint: marker.fingerprint, report: marker.report, base: '', branch: '', status: 'waiting', at: marker.launched, changed: [], conflicts: [], steps: [], reason: BACKGROUND_REASON };
+  if (held && now < Date.parse(marker.deadline)) return running();
+  if (!held && now - Date.parse(marker.launched) < BACKGROUND_START_GRACE_MS) return running();
+  let why: string;
+  if (held) {
+    const owner = lockOwner(readFileSync(lockFile, 'utf8'));
+    if (owner?.pid && (!owner.host || owner.host === markerProbes.host)) { try { deps.stop(owner.pid, marker.launched); } catch { /* reported below as an orphan either way */ } }
+    rmSync(lockFile, { force: true });
+    why = `The background acceptance trial ran past its deadline (${marker.deadline}) and was stopped${owner?.pid ? ` (pid ${owner.pid})` : ''}.`;
+  } else why = 'The background acceptance trial ended without a result (its process is gone, for instance after a restart).';
+  // A child that recorded its result and died before removing its marker needs nothing more.
+  if (placeholder || !latest) {
+    const problems: string[] = [];
+    const scratch = path.resolve(project.state_dir, 'acceptance', `trial-${marker.id}`);
+    const timeout = project.accept?.git_timeout_minutes ?? 2;
+    for (const args of [...(existsSync(scratch) ? [['worktree', 'remove', '-f', '-f', scratch]] : []), ['worktree', 'prune']]) {
+      try { withGitLockRetrySync(() => timedGit(timeout, project.root, ...args)); } catch (e) { problems.push(errorText(e)); }
+    }
+    if (orders.resolveTag(marker.tag)) {
+      const trial: AcceptanceTrial = { ...(latest ?? { fingerprint: marker.fingerprint, report: marker.report, base: '', branch: '', changed: [], conflicts: [], steps: [] }), id: marker.id, status: 'failed', at: new Date().toISOString(), reason: [why, problems.length ? `Scratch cleanup failed: ${problems.join(' | ')}` : ''].filter(Boolean).join('\n'), retryable: true };
+      orders.record(marker.tag, 'accept-trial', { ...trial });
+    }
+  }
+  rmSync(file, { force: true });
+  return undefined;
+}
+
+/** Checks every background trial of the project: orphans of orders no longer awaiting review are recovered too. */
+export function sweepBackgroundTrials(project: ProjectConfig, orders: Orders, deps: BackgroundDeps = defaultBackgroundDeps): void {
+  const dir = backgroundDir(project);
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) if (name.endsWith('.json')) checkBackgroundTrial(project, orders, path.join(dir, name), deps);
+}
+
+/** Background trials of the project whose child runs or is starting. */
+function liveBackgroundTrials(project: ProjectConfig): number {
+  const dir = backgroundDir(project);
+  if (!existsSync(dir)) return 0;
+  return readdirSync(dir).filter(name => {
+    if (!name.endsWith('.json')) return false;
+    const marker = readMarker(path.join(dir, name));
+    return !!marker && (lockHeld(path.join(dir, name.replace(/\.json$/, '.lock')), markerProbes) || Date.now() - Date.parse(marker.launched) < BACKGROUND_START_GRACE_MS);
+  }).length;
+}
+
+/**
+ * The non-blocking trial: notices a child that still runs, reuses a finished trial for the same inputs (same retry rules as
+ * `trialAcceptance`), or launches a detached child and records a `waiting` trial for it. Never waits for a step.
+ */
+export function launchAcceptanceTrial(project: ProjectConfig, orders: Orders, tag: string, spawn: TrialSpawn, deps: BackgroundDeps = defaultBackgroundDeps): AcceptanceTrial {
+  const canonical = orders.get(tag).order.tag, file = markerFile(project, canonical);
+  if (existsSync(file)) {
+    const running = checkBackgroundTrial(project, orders, file, deps);
+    if (running) return running;
+  }
+  const planned = planTrial(project, orders, canonical, false, false, AUTOMATIC_RETRY_MS);
+  if ('done' in planned) return planned.done;
+  const { input, result, record } = planned;
+  const slots = input.accept.parallel;
+  const held = Array.from({ length: slots }, (_, index) => lockHeld(path.join(project.state_dir, 'acceptance', `trial-${index}.lock`), markerProbes)).filter(Boolean).length;
+  if (held >= slots || liveBackgroundTrials(project) >= slots) { result.reason = SLOT_BUSY; return record(); }
+  const launched = new Date();
+  const marker: BackgroundMarker = { id: result.id, tag: canonical, report: result.report, fingerprint: result.fingerprint, launched: launched.toISOString(), deadline: new Date(launched.getTime() + trialBudgetMs(input.accept, input.doc.order.kind === 'intake')).toISOString(), actor: orders.actor };
+  mkdirSync(backgroundDir(project), { recursive: true });
+  writeFileAtomic(file, JSON.stringify(marker, null, 2) + '\n');
+  // Recorded before the child starts, so its own result is always the newer event.
+  result.reason = BACKGROUND_REASON;
+  orders.record(canonical, 'accept-trial', { ...result });
+  try {
+    const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../bin/alba.mjs');
+    spawn(process.execPath, [cli, 'acceptance', 'trial-run', canonical, '--id', result.id, '--project', path.resolve(project.file)], {
+      cwd: project.root, env: {}, envUnset: [], logFile: path.join(project.state_dir, 'acceptance', `logs-${result.id}`, 'background.log'),
+    });
+  } catch (e) {
+    rmSync(file, { force: true });
+    const failed: AcceptanceTrial = { ...result, status: 'failed', at: new Date().toISOString(), reason: `Could not start the background acceptance trial: ${errorText(e)}`, retryable: true };
+    orders.record(canonical, 'accept-trial', { ...failed });
+    return failed;
+  }
+  return result;
+}
+
+/**
+ * The child's side (`alba acceptance trial-run`): runs the trial the marker names, inline, then removes the marker. Returns
+ * undefined when the marker names another trial (the launcher gave up on this one, or a newer trial was launched).
+ */
+export function runBackgroundTrial(project: ProjectConfig, orders: Orders, tag: string, id: string): AcceptanceTrial | undefined {
+  const canonical = orders.get(tag).order.tag, file = markerFile(project, canonical);
+  const marker = readMarker(file);
+  if (marker?.id !== id) return undefined;
+  const release = tryLock(markerLock(project, canonical));
+  if (!release) return undefined;
+  try {
+    if (readMarker(file)?.id !== id) return undefined;
+    const as = marker.actor && marker.actor !== orders.actor ? new Orders(orders.store, undefined, marker.actor) : orders;
+    return attemptWith(project, as, canonical, () => trialAcceptance(project, as, canonical, false, false, AUTOMATIC_RETRY_MS, id));
+  } finally {
+    try { if (readMarker(file)?.id === id) rmSync(file, { force: true }); } finally { release(); }
+  }
 }
 
 function requireCleanBase(project: ProjectConfig): string {
