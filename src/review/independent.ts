@@ -136,7 +136,10 @@ export function isCheckoutUnchanged(cwd: string, commit: string, excludePaths: r
   return !reviewGit(cwd, 'status', '--porcelain', '--untracked-files=all', ...spec);
 }
 
-function deliveryInputs(project: ProjectConfig, orders: Orders, tag: string) {
+/** `tip` reads a branch's commit; a pass over many orders passes one built on a single `for-each-ref` (src/run/branch-tips.ts). */
+type TipLookup = (root: string, branch: string) => string | undefined;
+
+function deliveryInputs(project: ProjectConfig, orders: Orders, tag: string, tip?: TipLookup) {
   const doc = orders.get(tag), report = doc.reports.at(-1);
   if (!report || !doc.order.branch) throw new Error('Independent check requires a delivery report and a recorded branch.');
   const delivery = doc.runs.find(r => r.id === report.run) ?? doc.runs.at(-1);
@@ -148,13 +151,14 @@ function deliveryInputs(project: ProjectConfig, orders: Orders, tag: string) {
   const end = lines.findIndex((l, i) => i > heading && /^#{1,2}\s/.test(l));
   const acceptance = lines.slice(heading + 1, end < 0 ? undefined : end).join('\n').trim();
   if (!acceptance) throw new Error('Independent check requires a nonempty ## Acceptance section.');
-  const commit = reviewGit(project.root, 'rev-parse', '--verify', `refs/heads/${doc.order.branch}^{commit}`);
+  const commit = tip ? tip(project.root, doc.order.branch) : reviewGit(project.root, 'rev-parse', '--verify', `refs/heads/${doc.order.branch}^{commit}`);
+  if (!commit) throw new Error(`Branch refs/heads/${doc.order.branch} does not exist.`);
   const text = report.delivery_text ?? (delivery.last_file && existsSync(delivery.last_file) ? readFileSync(delivery.last_file, 'utf8') : '');
   return { doc, report, delivery, acceptance, text, commit, fingerprint: hash({ commit, branch: doc.order.branch, report, acceptance, text, worker: delivery.worker }) };
 }
 
-export function currentIndependentCheck(project: ProjectConfig, orders: Orders, tag: string): IndependentCheck | undefined {
-  try { const input = deliveryInputs(project, orders, tag); return independentChecks(orders, input.doc.order.tag).findLast(r => r.fingerprint === input.fingerprint); }
+export function currentIndependentCheck(project: ProjectConfig, orders: Orders, tag: string, tip?: TipLookup): IndependentCheck | undefined {
+  try { const input = deliveryInputs(project, orders, tag, tip); return independentChecks(orders, input.doc.order.tag).findLast(r => r.fingerprint === input.fingerprint); }
   catch { return undefined; }
 }
 

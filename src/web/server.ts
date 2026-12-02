@@ -132,8 +132,12 @@ export function startServer(options: ServerOptions): Server {
 
 /** GET reads answered by a reader thread: everything but streams and what needs this thread (SSH, sessions, the hub). */
 const BUFFERED = /^\/api\/(projects|orders|runs|producer|decisions|overview|workers|usage|needs|roles|skills|lessons|credits|resources|events|clean|config|plugins|routing|design|design-docs|docs|picks|art|intake|p)(\/|$)/;
-/** The reads among them that can take seconds: they have a reader of their own. */
-const SLOW = /^\/api\/(clean|usage|skills|roles|lessons)(\/|$)/;
+/**
+ * The reads among them that can take seconds: they have a reader of their own. An order's merge readiness and diff run git in the
+ * repository; on a busy machine that took tens of seconds and every list and page queued behind it on the fast reader.
+ */
+const SLOW = /^\/api\/((clean|usage|skills|roles|lessons)(\/|$)|orders\/[^/]+\/(readiness|diff)$)/;
+export const isSlowRead = (pathname: string): boolean => SLOW.test(pathname);
 
 /** The same, with the parts `alba serve` needs: the event hub and the interface's context. */
 export function createBoard(options: ServerOptions): Board {
@@ -511,7 +515,7 @@ export function createBoard(options: ServerOptions): Board {
       // (routes with their results, the clean plan's git checks, skills) would otherwise stop every other request, pages included.
       const buffered = req.method === 'GET' && !url.pathname.endsWith('/stream') && BUFFERED.test(url.pathname);
       if (lanes && buffered) {
-        const lane = SLOW.test(url.pathname) ? lanes.slow : lanes.fast;
+        const lane = isSlowRead(url.pathname) ? lanes.slow : lanes.fast;
         return void lane.call<{ status: number; headers: Record<string, string>; body?: Uint8Array }>('read', readArgs(lane, url, req.headers, port))
           .then(result => { if (!res.destroyed) { res.writeHead(result.status, result.headers); res.end(result.body ? Buffer.from(result.body) : undefined); } }).catch(fail);
       }

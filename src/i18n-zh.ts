@@ -582,6 +582,7 @@ export const zh: Record<string, string> = {
   'tick skipped: alba serve (pid {pid}) holds this state folder and runs the ticks itself.': '已跳过这次巡检：alba serve（pid {pid}）占用着这个状态文件夹，由它自己巡检。',
   'tick ({source}): nothing changed (exit {code})': '巡检（{source}）：没有变化（退出码 {code}）',
   'tick ({source}) failed: {why}': '巡检（{source}）失败：{why}',
+  'tick ({source}) took {seconds} s: dispatch {tick} s, producer pass {producer} s': '巡检（{source}）用了 {seconds} 秒：派工 {tick} 秒，制作人巡查 {producer} 秒',
   '{tag}: run {run} ended: {outcome} ({why})': '{tag}：派工 {run} 已结束：{outcome}（{why}）',
   'end check failed: {why}': '收尾检查失败：{why}',
   'The dispatch table changed: imported (created {c}, updated {u}).': '调度表有改动，已导入（新建 {c}，更新 {u}）。',

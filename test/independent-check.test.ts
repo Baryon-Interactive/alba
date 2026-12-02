@@ -8,6 +8,7 @@ import { validateProject } from './state-helper.ts';
 import { validateWorkers } from '../src/workers/config.ts';
 import type { Probes } from '../src/tick/gather.ts';
 import { tick } from '../src/tick/gather.ts';
+import { branchTipsOnce, readBranchTips } from '../src/run/branch-tips.ts';
 import { currentIndependentCheck, independentChecks, needsIndependentCheck, parseIndependentVerdict, pollIndependentChecks, reviewRunsToday, startIndependentCheck, verifierArgs } from '../src/review/independent.ts';
 import { intakeProducer, producerAct, runProducerAction, runProducerActions } from '../src/producer/producer.ts';
 import { producerLog } from '../src/producer/activity.ts';
@@ -129,6 +130,16 @@ test('changed branch or acceptance invalidates a passing check, but a person can
   const producer = new Orders(f.orders.store, undefined, 'producer');
   assert.throws(() => approve(f.project, producer, 'CAT1'), /Independent check has not passed/);
   assert.equal(approve(f.project, f.orders, 'CAT1').accept, 'Acceptance pipeline passed');
+});
+
+test('a pass over many orders finds the current check from one branch-tip read, not a rev-parse per order', t => {
+  const f = fixture(t); startIndependentCheck(f, 'CAT1'); f.finish(block(pass));
+  let reads = 0;
+  const tips = branchTipsOnce(root => { reads++; return readBranchTips(root); });
+  for (let i = 0; i < 5; i++) assert.equal(currentIndependentCheck(f.project, f.orders, 'CAT1', tips.tip)?.status, 'passed');
+  assert.equal(reads, 1);
+  // A branch that is gone is no current check, as with rev-parse.
+  assert.equal(currentIndependentCheck(f.project, f.orders, 'CAT1', () => undefined), undefined);
 });
 
 test('a human approval ignores an explicitly failed verdict', t => {

@@ -47,6 +47,8 @@ export interface ServeOptions extends Omit<ServerOptions, 'loop' | 'workers'> {
   debounceMs?: number;
   /** Read workers.yaml and the project files again when they change (default true). */
   reloadConfigs?: boolean;
+  /** A tick (dispatch and producer pass) at least this long prints where its time went (default 60000). */
+  slowTickMs?: number;
   /** The other projects served with these, sharing the workers file: their open runs count against each worker's concurrency. */
   peerProjects?: ProjectConfig[];
   /** The serve's fleet lock (src/serve/fleet.ts), when each project runs in a thread of its own. */
@@ -239,11 +241,18 @@ export function startCoordinator(options: ServeOptions, board: Board): Serve {
           if (!sessionEnabled(project) && session && !directorMessages(project).some(m => m.status === 'running')) { void session.stop(); sessions.delete(project.id); }
           reconcileProducerSession(project);
           if (sessionEnabled(project) && !sessions.has(project.id)) sessions.set(project.id, producerSession(project, ordersFor(project), undefined, options.probes, options.workers.file));
+          const began = Date.now();
           const result = executeTick({ project, orders: ordersFor(project), workers, probes: tickProbes, peers: peers(project) }, { maxDispatch: options.maxDispatch });
+          const ticked = Date.now();
           for (const f of result.silentEnds ?? []) notifySilentEnd(project.id, f);
           board.ctx.onReadings?.(project.id, result);
           const r = result.report;
           const open = producerPass(project, ordersFor(project), { tick: r, workers: result.workers, workersFile: workers, now: options.probes.now(), env: { workers, probes: options.probes } });
+          // Where a slow tick's time went, so a stall on a busy machine can be traced from the log (src/tick, src/producer).
+          const tickMs = ticked - began, producerMs = Date.now() - ticked;
+          if (tickMs + producerMs >= (options.slowTickMs ?? 60_000)) {
+            lines.push(`${options.projects.length > 1 || options.peerProjects?.length ? `[${project.id}] ` : ''}${t('tick ({source}) took {seconds} s: dispatch {tick} s, producer pass {producer} s', { source, seconds: Math.round((tickMs + producerMs) / 1000), tick: Math.round(tickMs / 1000), producer: Math.round(producerMs / 1000) })}`);
+          }
           const guest = sessions.get(project.id); if (guest) void guest.onPass(open).catch(e => options.print(t('producer session failed: {why}', { why: (e as Error).message.split('\n')[0] })));
           state.lastTickAt = r.at;
           state.lastExitCode = r.exitCode;

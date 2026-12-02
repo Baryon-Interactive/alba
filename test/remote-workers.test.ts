@@ -263,8 +263,10 @@ writeFileSync(process.env.ALBA_LAST_FILE, 'assets were real');
     const start = ((program: string, args: string[], options: any) => {
       if (program !== 'ssh') return spawn(program, args, options);
       const command = args.at(-1)!;
-      const into = /^tar -xf - -C "(.+)"$/.exec(command)?.[1];
-      if (into) { mkdirSync(into, { recursive: true }); return spawn('tar', ['-xf', '-'], { ...options, cwd: into }); }
+      // LFS objects are unpacked with -k: an object another run already placed is kept, not overwritten.
+      const unpack = /^tar -x(k?)f - -C "(.+)"$/.exec(command);
+      const into = unpack?.[2];
+      if (into) { mkdirSync(into, { recursive: true }); return spawn('tar', [unpack![1] ? '-xkf' : '-xf', '-'], { ...options, cwd: into }); }
       const from = /^tar -cf - -C "(.+?)" (.+)$/.exec(command);
       if (from) return spawn('tar', ['-cf', '-', ...from[2]!.split(' ')], { ...options, cwd: from[1] });
       return spawn('powershell', ps('run', ['-Port', '0']), options);

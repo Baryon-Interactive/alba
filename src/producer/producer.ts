@@ -36,6 +36,7 @@ import type { CleanPlan } from '../api/types.ts';
 import { checkToolJob, createToolJob, startToolJob } from '../plugins/jobs.ts';
 import { designGoalCases, freeGoalCapacity, goalOrderMatches, isGoalDraft } from './goals.ts';
 import { reserveDraftAllowance } from './drafting-budget.ts';
+import { branchTipsOnce } from '../run/branch-tips.ts';
 import { currentIndependentCheck, needsIndependentCheck, pollIndependentChecks, startIndependentCheck, IndependentCheckPending } from '../review/independent.ts';
 
 export interface ProducerActionDetails {
@@ -275,6 +276,7 @@ export function intakeProducer(project: ProjectConfig, orders: Orders, options: 
   runAcceptanceTrials(project, orders);
   const now = atIso(options.now);
   const docs = orders.all();
+  const tips = branchTipsOnce();
   const cases = readStateJson<ProducerCase[]>(project, CASES, []);
   const openKeys = new Set<string>();
   for (const c of cases.filter(c => c.key.startsWith('lint/'))) {
@@ -316,8 +318,9 @@ export function intakeProducer(project: ProjectConfig, orders: Orders, options: 
     const settled = ['merged', 'cancelled', 'held', 'dropped', 'planned', 'draft', 'queued', 'waiting-needs', 'waiting-children'].includes(stage);
     const attempts = attemptFacts(doc);
     if (!active && !settled && stage !== 'monitoring' && !(stage === 'awaiting-review' && latest?.status === 'ready') && (attempts.consecutive_failures >= 3 || attempts.reworks >= 3 || attempts.same_gate_failing.length)) add({ key: `repeated-failure/${doc.order.tag}`, project: project.id, trigger: 'repeated-failure', order: doc.order.tag, facts: { run: doc.runs.at(-1)?.id, report: latest?.seq }, card: card('repeated-failure', doc, summaryFor(doc, latest), [`order:${doc.order.tag}`], undefined, stage) });
-    const independent = currentIndependentCheck(project, orders, doc.order.tag);
-    if (independent?.status === 'failed' && stage === 'awaiting-review') {
+    // Only a delivery awaiting review can have a failed check that matters; the branch tips are read once per pass, not once per order.
+    const independent = stage === 'awaiting-review' ? currentIndependentCheck(project, orders, doc.order.tag, tips.tip) : undefined;
+    if (independent?.status === 'failed') {
       add({ key: `independent-check/${doc.order.tag}/${independent.id}`, project: project.id, trigger: 'independent-check-failed', order: doc.order.tag,
         facts: { check: independent.id, report: independent.report, summary: independent.reason, checked: independent.verdict?.checked ?? [] },
         card: card('independent-check-failed', doc, independent.reason ?? 'Independent check failed', [`order:${doc.order.tag}`, `/p/${encodeURIComponent(project.id)}/orders/${encodeURIComponent(doc.order.tag)}#independent-check-${independent.id}`], undefined, stage) });

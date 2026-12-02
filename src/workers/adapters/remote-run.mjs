@@ -120,7 +120,14 @@ export async function runRemote(spec, transport = {}) {
     writeFileSync(path.join(dir, 'exclude.txt'), existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : '', 'utf8');
     lfs = lfsObjects();
     if (lfs.oids.length) writeFileSync(path.join(dir, 'lfs-oids.txt'), lfs.oids.join('\n') + '\n', 'utf8');
-    const { program, args, env, env_unset, identity, repo, worktree, branch } = spec;
+    const { program, env, env_unset, identity, repo, worktree, branch } = spec;
+    // A --json-schema file written in this machine's state folder does not exist on the host: send it with the run and point there.
+    const args = [...(spec.args ?? [])];
+    for (let i = 0; i < args.length - 1; i++) {
+      if (args[i] !== '--json-schema' || args[i + 1] === 'off' || !path.isAbsolute(args[i + 1]) || !existsSync(args[i + 1])) continue;
+      cpSync(args[i + 1], path.join(dir, 'report.schema.json'));
+      args[i + 1] = `${runDir}/report.schema.json`;
+    }
     writeFileSync(path.join(dir, 'spec.json'), JSON.stringify({ program, args, env, env_unset, identity, repo, worktree, branch, read_only: spec.read_only, read_only_home: spec.read_only_home }, null, 2), 'utf8');
     say(`sending ${files.length} alba files and the order to ${spec.ssh}:${runDir}`);
     const make = `powershell -NoProfile -NonInteractive -Command "New-Item -ItemType Directory -Force -Path '${spec.workspace}' | Out-Null"`;
@@ -152,7 +159,7 @@ export async function runRemote(spec, transport = {}) {
       writeFileSync(list, have.map(objectPath).join('\n') + '\n', 'utf8');
       const bytes = have.reduce((n, oid) => n + statSync(path.join(lfs.dir, objectPath(oid))).size, 0);
       say(`sending ${have.length} LFS object(s) (${(bytes / 1e6).toFixed(1)} MB) to ${spec.ssh}:${spec.repo}/lfs/objects`);
-      await sendTar(lfs.dir, ['-T', list], `tar -xf - -C ${q(`${spec.repo}/lfs/objects`)}`);
+      await sendTar(lfs.dir, ['-T', list], `tar -xkf - -C ${q(`${spec.repo}/lfs/objects`)}`);
     } finally { removeTreeSync(listDir, { onError: say }); }
   }
 

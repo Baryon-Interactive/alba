@@ -226,3 +226,25 @@ test('D1: Git LFS filter smudges only files inside sparse paths', () => {
     s.cleanup();
   }
 });
+
+test('D4: a full checkout that fails half way leaves no worktree and no new branch behind for the next tick to reuse', () => {
+  const s = setupRepo();
+  try {
+    // post-checkout runs after the files are written; its exit status becomes the exit status of git worktree add
+    const hooks = path.join(s.root, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    writeFileSync(path.join(hooks, 'post-checkout'), '#!/bin/sh\nexit 1\n');
+    try { execFileSync('chmod', ['+x', path.join(hooks, 'post-checkout')]); } catch { /* windows: git runs hooks through sh */ }
+    const t = s.orders.add({ tag: 'T9', title: 'Interrupted checkout', kind: 'task' });
+    const plan = planWorktree(s.cfg, t.order);
+    assert.equal(plan.sparse?.length ?? 0, 0);
+    assert.throws(() => ensureWorktree(s.cfg, plan));
+    assert.equal(existsSync(plan.path), false, 'the half-made worktree is removed');
+    const branches = execFileSync('git', ['-C', s.root, 'branch', '--list', plan.branch], { encoding: 'utf8' }).trim();
+    assert.equal(branches, '', 'the branch created for it is deleted');
+    rmSync(path.join(hooks, 'post-checkout'));
+    assert.equal(ensureWorktree(s.cfg, plan).created, true, 'the next attempt starts clean');
+  } finally {
+    s.cleanup();
+  }
+});
