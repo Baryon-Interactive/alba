@@ -25,7 +25,7 @@ Four `serve.notice` stream events report progress and outcomes: `reload-started`
 ## What is refused and why
 
 - **Reload already in progress**: a second reload request while preflight, preparation or draining is running is refused so two replacement processes are never started at once.
-- **Held acceptance or tool lease** (without `--force`): acceptance trials and tool-plugin jobs record the `alba serve` process PID on their resource leases (`_leases.json` and `machine.sqlite`). Exiting the serve while one is active would cut off the in-process step; `--force` overrides when the operator intends to interrupt it.
+- **Held acceptance or tool lease** (without `--force`): an acceptance trial or tool-plugin job run inside the serve records the `alba serve` process PID on its resource leases (`_leases.json` and `machine.sqlite`). Exiting the serve while one is active would cut off the in-process step; `--force` overrides when the operator intends to interrupt it. Automatic acceptance trials run in their own detached process ([background trials](../workflow/026-acceptance-pipeline.md#background-trials)): their leases name that process, they keep running through a reload and do not block it.
 - **Failing code smoke**: syntax errors or broken imports in the updated tree are caught before the running serve drains.
 - **Uncommitted branch switch or mid-operation git state under `--watch-code`**: switching branches or running an interactive rebase, merge, cherry-pick or revert leaves intermediate files in `src/` that should not be loaded automatically.
 

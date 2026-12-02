@@ -70,6 +70,7 @@ import { DEFAULT_DRAIN_SECONDS, createServeLogger, runServeReloadCli, runTakeove
 import { hasDeliveryChecks } from '../check/delivery.ts';
 import { startIndependentCheck } from '../review/independent.ts';
 import { computeFirstPassStats, disputeFirstPass, formatFirstPassStats } from '../review/first-pass-stats.ts';
+import { runBackgroundTrial } from '../review/acceptance.ts';
 import { lintDelivery } from '../producer/delivery-lint.ts';
 import { runCheck, formatCheck } from '../check/check.ts';
 import { adopt, loadRefs, parseResults, saveRefs } from '../check/refs.ts';
@@ -802,6 +803,13 @@ ${editorLines(editors, projects.length > 1)}` : body;
     }
     return fail('Usage: {usage}', { usage: 'alba editors [list] [--json] | restart <TAG> | stop <TAG>' });
   })();
+  if (group === 'acceptance' && command === 'trial-run') {
+    // Internal: the detached child of a background acceptance trial (src/review/acceptance.ts, launchAcceptanceTrial).
+    const tag = rest[0];
+    if (!tag || !values.id) fail('Usage: {usage}', { usage: 'alba acceptance trial-run <TAG> --id <trial>' });
+    const trial = runBackgroundTrial(cfg, orders, tag!, values.id!);
+    return trial ? `${tag}: acceptance trial ${trial.id} ${trial.status}${trial.reason ? `: ${trial.reason.split('\n')[0]}` : ''}` : `${tag}: acceptance trial ${values.id} is no longer wanted.`;
+  }
   if (group === 'tools') return runTools(cfg, orders, command, rest, { json: values.json === true, order: values.order, input: values.input, arg: values.arg, quote: values.quote }, code => { exitCode = code; });
   if (group === 'plugins') return runPlugins(cfg, command, rest, values.json === true, code => { exitCode = code; });
   if (group === 'route' || group === 'classify' || group === 'skills' || group === 'roles' || group === 'routing') return runRouting(group, command === undefined ? rest : [command, ...rest], values, cfg, orders, () => workersOf(values.workers, cfg)).then(text => text ?? '');
