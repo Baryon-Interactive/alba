@@ -513,7 +513,8 @@ export function tick(project: ProjectConfig, orders: Orders, workersFile: Worker
       ...(lastAction?.kind === 'answer' ? { answer: true } : {}),
       transientFailures: lastRun?.worker ? trailingTransientFailures(d.runs, lastRun.worker) : 0, lastRunEndedAt: lastRun?.ended,
       resume: bounced || (!!lastRun?.ended && lastRun.outcome !== 'completed' && (lastAction?.seq ?? 0) < lastRun.seq),
-      ...(lastRun?.worker && (bounced || lastRun.outcome !== 'completed' || notes.some(n => n.kind === 'monitor')) ? { resumeWorker: lastRun.worker } : {}),
+      // A worker turned off in the workers file cannot resume its session; the order's own worker takes it instead.
+      ...(lastRun?.worker && workersFile.workers.find(w => w.id === lastRun.worker)?.enabled !== false && (bounced || lastRun.outcome !== 'completed' || notes.some(n => n.kind === 'monitor')) ? { resumeWorker: lastRun.worker } : {}),
       ...(notes.some(n => n.kind === 'monitor') ? { monitorResume: true } : {}),
       ...rotateOf(d, lastRun, lastAction?.seq ?? 0, workersFile),
       ...(stage === 'queued' && project.resources ? { uses: usesOf(project, d) } : {}),
